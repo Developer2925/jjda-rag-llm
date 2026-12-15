@@ -1,0 +1,128 @@
+@import "@fontsource-variable/newsreader/index.css";
+@import "@fontsource-variable/geist/index.css";
+@import "@fontsource/noto-serif-jp/400.css";
+@import "@fontsource/noto-serif-jp/500.css";
+@import "@fontsource/noto-sans-jp/400.css";
+@import "@fontsource/noto-sans-jp/500.css";
+
+@import "tailwindcss";
+@import "@heroui/styles";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Palette from web/design/README.md. Names verified against the live HeroUI
+ * v3.2.9 theme: 25 of 28 are real tokens. --sidebar, --sidebar-foreground and
+ * --accent-soft are ours (the design source calls them derived).
+ */
+:root {
+  --background: #faf9f5;
+  --foreground: #3d3929;
+  --surface: #ffffff;
+  --surface-foreground: #141413;
+  --surface-secondary: #f5f4ee;
+  --surface-tertiary: #ede9de;
+  --overlay: #ffffff;
+  --overlay-foreground: #28261b;
+  --accent: #c96442;
+  --accent-foreground: #ffffff;
+  --default: #e9e6dc;
+  --default-foreground: #535146;
+  --muted: #83827d;
+  --field-background: #ffffff;
+  --field-foreground: #141413;
+  --field-placeholder: #83827d;
+  --field-border: #b4b2a7;
+  --field-border-width: 1px;
+  --border: #dad9d4;
+  --separator: #ebebeb;
+  --focus: #c96442;
+  --link: #c96442;
+  --success: #346538;
+  --warning: #956400;
+  --danger: #9f2f2d;
+  --radius: 0.5rem;
+
+  /* derived, not in the supplied palette */
+  --sidebar: #f5f4ee;
+  --sidebar-foreground: #3d3d3a;
+  --accent-soft: #f3e4dc;
+
+  /* the design puts a shadow on the composer only, never globally */
+  --surface-shadow: none;
+}
+
+.dark {
+  --background: #262624;
+  --foreground: #c3c0b6;
+  --surface: #30302e;
+  --surface-foreground: #faf9f5;
+  --surface-secondary: #1f1e1d;
+  --surface-tertiary: #3e3e38;
+  --overlay: #30302e;
+  --overlay-foreground: #e5e5e2;
+  --accent: #d97757;
+  --accent-foreground: #ffffff;
+  --default: #3e3e38;
+  --default-foreground: #c3c0b6;
+  --muted: #b7b5a9;
+  --field-background: #30302e;
+  --field-foreground: #faf9f5;
+  --field-placeholder: #b7b5a9;
+  --field-border: #52514a;
+  --field-border-width: 1px;
+  --border: #3e3e38;
+  --separator: #3e3e38;
+  --focus: #d97757;
+  --link: #d97757;
+  --success: #8fc79b;
+  --warning: #e8c46a;
+  --danger: #f0a19c;
+
+  --sidebar: #1f1e1d;
+  --sidebar-foreground: #c3c0b6;
+  --accent-soft: #3b2b25;
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", "Noto Sans JP", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Newsreader Variable", "Noto Serif JP", ui-serif, Georgia, serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: "Geist Variable", "Noto Sans JP", ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Assistant answer: react-markdown output, styled in one place. */
+.answer {
+  font-size: 15px;
+  line-height: 26px;
+  overflow-wrap: anywhere;
+}
+.answer :where(p, ul, ol) { margin: 0.25rem 0; }
+.answer :where(h1, h2, h3) { font-size: 15px; font-weight: 600; margin: 1.25rem 0 0.25rem; }
+.answer ul { list-style: disc; padding-inline-start: 1.25rem; }
+.answer ol { list-style: decimal; padding-inline-start: 1.25rem; }
+.answer li::marker { color: var(--muted); }
+.answer strong { font-weight: 600; }

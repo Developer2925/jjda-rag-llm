@@ -1,0 +1,20 @@
+{
+  "agent_id": "rca_clarifier_reporter",
+  "name": "原因分析インタビュー＆報告書作成エージェント",
+  "description": "不足情報を確認してから原因分析を行い、報告書ドラフトを作成する。",
+  "max_retrieval_loops": 2,
+  "steps": [
+    {
+      "type": "clarify_missing_facts",
+      "label": "不足情報の確認"
+    },
+    {
+      "type": "multi_query_search",
+      "label": "複数クエリ検索"
+    },
+    {
+      "type": "execute_skill",
+      "skill_id": "incident_report_drafter"
+    }
+  ]
+}

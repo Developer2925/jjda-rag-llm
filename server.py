@@ -1,0 +1,701 @@
+"""JJDA Assist HTTP API + static host. Starlette + uvicorn, loopback only.
+
+Engines are blocking, so every call goes through run_in_threadpool. One heavy
+job at a time: chat, agent run and ingest share HEAVY_LOCK and a second caller
+gets 409. Security boundary lives in SecurityMiddleware: Host allowlist
+(DNS rebinding), Origin + X-JJDA on every non-GET, strict CSP, no CORS headers.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional
+
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+import memory_db as mdb
+import rag_engine as rag
+import studio_engine as studio
+
+BASE_DIR = Path(__file__).resolve().parent
+DIST_DIR = BASE_DIR / "web" / "dist"
+
+HOST = "127.0.0.1"
+PORT = 8600
+ALLOWED_HOSTS = {"127.0.0.1:8600", "localhost:8600"}
+ALLOWED_ORIGINS = {"http://127.0.0.1:8600", "http://localhost:8600"}
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_CHAT_CHARS = 20000
+
+CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+    "form-action 'none'; object-src 'none'"
+)
+SECURITY_HEADERS = (
+    ("Content-Security-Policy", CSP),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+)
+
+HEAVY_LOCK = threading.Lock()
+LOG = logging.getLogger("jjda.server")
+
+VOLUME_PATTERN = re.compile(r"[0-9]{1,3}[A-Za-z]?")
+_SENTINEL = object()
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+def _valid_id(value: Any) -> bool:
+    return studio.is_valid_id(value)
+
+
+def _bad(message: str, code: int = 400) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=code)
+
+
+def _body(payload: Any) -> Dict[str, Any]:
+    return payload if isinstance(payload, dict) else {}
+
+
+async def _json(request: Request) -> Optional[Dict[str, Any]]:
+    """Parsed JSON object, or None when the body is not valid JSON."""
+    try:
+        return _body(await request.json())
+    except ValueError:
+        return None
+
+
+class LockedStream(StreamingResponse):
+    """Owns HEAVY_LOCK for the life of the response.
+
+    Released here, not inside the generator: a generator that never started
+    (client dropped before the first chunk) never runs its own finally.
+    """
+
+    def __init__(self, content, **kwargs):
+        super().__init__(content, **kwargs)
+        self._held = True
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._held:
+                self._held = False
+                HEAVY_LOCK.release()
+
+
+def _json_text(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _sse(event: str, data: Dict[str, Any]) -> bytes:
+    return f"event: {event}\ndata: {_json_text(data)}\n\n".encode("utf-8")
+
+
+async def _async_events(iterator) -> AsyncIterator[Dict[str, Any]]:
+    """Advance a blocking generator on the threadpool, one item at a time."""
+    while True:
+        item = await run_in_threadpool(next, iterator, _SENTINEL)
+        if item is _SENTINEL:
+            return
+        yield item
+
+
+class SecurityMiddleware:
+    """Pure ASGI: no BaseHTTPMiddleware, so streaming is untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        host = headers.get("host", "")
+        method = scope.get("method", "GET")
+
+        if host not in ALLOWED_HOSTS:
+            return await self._reject(send, 403)
+        if method not in ("GET", "HEAD"):
+            if headers.get("origin", "") not in ALLOWED_ORIGINS or headers.get("x-jjda") != "1":
+                return await self._reject(send, 403)
+
+        is_api = scope.get("path", "").startswith("/api")
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                raw = list(message.get("headers") or [])
+                present = {k.decode("latin-1").lower() for k, _ in raw}
+                for name, value in SECURITY_HEADERS:
+                    if name.lower() not in present:
+                        raw.append((name.encode(), value.encode()))
+                if is_api and "cache-control" not in present:
+                    raw.append((b"cache-control", b"no-store"))
+                message["headers"] = raw
+            await send(message)
+
+        return await self.app(scope, receive, send_wrapper)
+
+    async def _reject(self, send, status: int):
+        raw = [(b"content-type", b"application/json")]
+        for name, value in SECURITY_HEADERS:
+            raw.append((name.encode(), value.encode()))
+        raw.append((b"cache-control", b"no-store"))
+        await send({"type": "http.response.start", "status": status, "headers": raw})
+        await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
+
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+SELECTABLE_MODELS = ("qwen3:8b", "qwen2.5:7b")  # chat models only; hides coder/other installs
+
+
+async def api_status(request: Request):
+    try:
+        system = await run_in_threadpool(mdb.get_system_status)
+        installed = await run_in_threadpool(mdb.ollama_models_installed)
+        models = [m for m in SELECTABLE_MODELS if m in installed]
+        count = await run_in_threadpool(rag.collection_count)
+    except Exception:  # noqa: BLE001
+        LOG.exception("status failed")
+        return _bad("status_unavailable", 500)
+    return JSONResponse({"system": system, "models": models, "count": count})
+
+
+# ---------------------------------------------------------------------------
+# sessions
+# ---------------------------------------------------------------------------
+async def sessions_collection(request: Request):
+    if request.method == "GET":
+        try:
+            rows = await run_in_threadpool(mdb.list_sessions)
+        except Exception:  # noqa: BLE001
+            LOG.exception("list_sessions failed")
+            return _bad("sessions_unavailable", 500)
+        return JSONResponse({"sessions": rows})
+
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    title = str(data.get("title") or "New chat")[:80]
+    party = data.get("affected_party") or "patient"
+    if party not in ("patient", "visitor", "staff", "all"):
+        return _bad("bad_party")
+    try:
+        session_id = await run_in_threadpool(mdb.create_session, title, party)
+    except Exception:  # noqa: BLE001
+        LOG.exception("create_session failed")
+        return _bad("session_create_failed", 500)
+    return JSONResponse({"id": session_id})
+
+
+async def session_item(request: Request):
+    session_id = request.path_params["session_id"]
+    if not _valid_id(session_id):
+        return _bad("bad_id")
+
+    if request.method == "DELETE":
+        try:
+            await run_in_threadpool(mdb.delete_session, session_id)
+        except Exception:  # noqa: BLE001
+            LOG.exception("delete_session failed")
+            return _bad("session_delete_failed", 500)
+        return JSONResponse({"ok": True})
+
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    if "title" in data:
+        title = str(data.get("title") or "").strip()[:80]
+        if not title:
+            return _bad("bad_title")
+        await run_in_threadpool(mdb.rename_session, session_id, title)
+    if "affected_party" in data:
+        party = data.get("affected_party")
+        if party not in ("patient", "visitor", "staff", "all"):
+            return _bad("bad_party")
+        await run_in_threadpool(mdb.set_session_party, session_id, party)
+    return JSONResponse({"ok": True})
+
+
+async def session_messages(request: Request):
+    session_id = request.path_params["session_id"]
+    if not _valid_id(session_id):
+        return _bad("bad_id")
+    try:
+        rows = await run_in_threadpool(mdb.get_messages, session_id)
+    except Exception:  # noqa: BLE001
+        LOG.exception("get_messages failed")
+        return _bad("messages_unavailable", 500)
+    return JSONResponse({"messages": rows})
+
+
+# ---------------------------------------------------------------------------
+# chat (SSE)
+# ---------------------------------------------------------------------------
+def _citations_from_hits(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Same shape as app.citations_from_hits, so the UI has one contract."""
+    out = []
+    for hit in hits:
+        payload = hit.get("payload") or {}
+        out.append(
+            {
+                "volume": payload.get("volume"),
+                "issue": payload.get("issue"),
+                "page": payload.get("page"),
+                "article_title": payload.get("article_title"),
+                "source_file": payload.get("source_file"),
+                "affected_party": payload.get("affected_party"),
+                "snippet": str(payload.get("text", ""))[:400],
+                "score": hit.get("score"),
+            }
+        )
+    return out
+
+
+NO_SOURCES_ANSWER = (
+    "該当するJJDA資料が見つかりませんでした。\n\n"
+    "資料に根拠がないため、回答は生成していません。"
+    "ライブラリにPDFを追加するか、質問の言葉を変えて再度お試しください。"
+)
+
+
+def _fallback_answer(hits: List[Dict[str, Any]]) -> str:
+    """Same five headings as app.fallback_answer, citation-free wording."""
+    lines = [
+        "1. インシデント分類・重症度評価",
+        "- 資料検索は完了しましたが、回答を生成できませんでした。",
+        "",
+        "2. 初動対応・救急処置",
+        "- 資料に記載なし",
+        "",
+        "3. 院内報告・記録",
+        "- 資料に記載なし",
+        "",
+        "4. 患者・家族への説明",
+        "- 資料に記載なし",
+        "",
+        "5. 再発防止策",
+        "- 資料に記載なし",
+        "",
+        "参照文献",
+    ]
+    if hits:
+        for hit in hits:
+            payload = hit.get("payload") or {}
+            lines.append(
+                f"- Vol.{payload.get('volume', '?')} No.{payload.get('issue', '?')} "
+                f"p.{payload.get('page', '?')}"
+            )
+    else:
+        lines.append("- 該当資料なし")
+    return "\n".join(lines)
+
+
+async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
+    text = str(data.get("text") or "").strip()
+    model = str(data.get("model") or mdb.DEFAULT_MODEL)
+    skill_id = data.get("skill_id") or None
+    agent_id = data.get("agent_id") or None
+    session_id = data.get("session_id") or None
+
+    if model not in mdb.MODEL_CHOICES:
+        model = mdb.DEFAULT_MODEL
+
+    skill = await run_in_threadpool(studio.load_skill, skill_id) if skill_id else None
+    agent = await run_in_threadpool(studio.load_agent, agent_id) if agent_id else None
+
+    clean = await run_in_threadpool(mdb.scrub_pii, text)
+    if not session_id:
+        session_id = await run_in_threadpool(mdb.create_session, clean[:40] or "New chat", "patient")
+    await run_in_threadpool(mdb.append_message, session_id, "user", clean)
+    history = await run_in_threadpool(mdb.get_messages, session_id)
+    user_turns = len([m for m in history if m.get("role") == "user"])
+
+    mode_used = "chat"
+    citations: List[Dict[str, Any]] = []
+    trace: List[Dict[str, Any]] = []
+    answer = ""
+
+    if agent:
+        mode_used = f"agent:{agent['agent_id']}"
+        yield _sse("status", {"stage": "agent", "detail": agent["agent_id"]})
+        iterator = studio.run_agent(agent, history, model, should_cancel=lambda: False)
+        async for event in _async_events(iterator):
+            state = event.get("status")
+            if state == "progress":
+                yield _sse("status", {"stage": "agent", "detail": event.get("message", "")})
+            elif state == "needs_user_input":
+                trace = event.get("trace", [])
+                questions = event.get("questions", [])
+                answer = "追加情報が必要です。\n\n" + "\n".join(f"- {q}" for q in questions)
+                yield _sse("status", {"stage": "needs_user_input", "questions": questions})
+            elif state == "error":
+                yield _sse("error", {"code": "agent_failed"})
+                trace = event.get("trace", [])
+            elif state == "cancelled":
+                answer = "エージェント実行を中止しました。"
+            elif state == "done":
+                answer = event.get("answer", "")
+                citations = event.get("citations", []) or []
+                trace = event.get("trace", []) or []
+        yield _sse("citations", {"citations": citations})
+        yield _sse("answer", {"text": answer})
+    else:
+        mode_used = f"skill:{skill['skill_id']}" if skill else "chat"
+        yield _sse("status", {"stage": "retrieving"})
+        first_user = next((m["content"] for m in history if m.get("role") == "user"), "")
+        latest_user = next(
+            (m["content"] for m in reversed(history) if m.get("role") == "user"), ""
+        )
+        query = latest_user
+        if user_turns > 1:
+            query = await run_in_threadpool(rag.build_followup_query, first_user, latest_user)
+
+        party = (skill or {}).get("affected_party_filter", "all")
+        boost = float((skill or {}).get("recency_boost", 0.0) or 0.0)
+        try:
+            hits = await run_in_threadpool(
+                rag.hybrid_search,
+                query,
+                top_k=5,
+                affected_party_filter=party,
+                recency_boost=boost,
+            )
+        except Exception:  # noqa: BLE001
+            LOG.exception("retrieval failed")
+            hits = []
+        citations = _citations_from_hits(hits)
+        yield _sse("citations", {"citations": citations})
+
+        if not hits:
+            # Nothing to ground on: a local model would invent guidance and references.
+            yield _sse("answer", {"text": NO_SOURCES_ANSWER})
+            await run_in_threadpool(
+                mdb.append_message, session_id, "assistant", NO_SOURCES_ANSWER,
+                mode_used=mode_used, model_used=model, citations=[], trace=[],
+            )
+            yield _sse("done", {"session_id": session_id})
+            return
+
+        yield _sse("status", {"stage": "generating"})
+        try:
+            prompt = await run_in_threadpool(
+                mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1
+            )
+            answer = await run_in_threadpool(
+                mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
+            )
+            answer += await run_in_threadpool(mdb.grounding_notice, answer, hits)
+        except mdb.OllamaError:
+            LOG.exception("ollama failed")
+            answer = _fallback_answer(hits)
+            yield _sse("error", {"code": "model_unavailable"})
+        except Exception:  # noqa: BLE001
+            LOG.exception("generation failed")
+            answer = _fallback_answer(hits)
+            yield _sse("error", {"code": "generation_failed"})
+        yield _sse("answer", {"text": answer})
+
+    await run_in_threadpool(
+        mdb.append_message,
+        session_id,
+        "assistant",
+        answer,
+        mode_used=mode_used,
+        model_used=model,
+        citations=citations,
+        trace=trace,
+    )
+    yield _sse("done", {"session_id": session_id})
+
+
+async def api_chat(request: Request):
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    if not str(data.get("text") or "").strip():
+        return _bad("empty_text")
+    if len(str(data["text"])) > MAX_CHAT_CHARS:
+        return _bad("too_long")
+    if data.get("skill_id") and not _valid_id(data["skill_id"]):
+        return _bad("bad_id")
+    if data.get("agent_id") and not _valid_id(data["agent_id"]):
+        return _bad("bad_id")
+    if data.get("session_id") and not _valid_id(data["session_id"]):
+        return _bad("bad_id")
+    if not HEAVY_LOCK.acquire(blocking=False):
+        return _bad("busy", 409)
+
+    return LockedStream(chat_stream(data), media_type="text/event-stream")
+
+
+# ---------------------------------------------------------------------------
+# skills and agents
+# ---------------------------------------------------------------------------
+def _kind(kind: str) -> Dict[str, Any]:
+    if kind == "skills":
+        return {
+            "list": studio.list_skills,
+            "load": studio.load_skill,
+            "save": studio.save_skill,
+            "delete": studio.delete_skill,
+            "duplicate": studio.duplicate_skill,
+            "id_key": "skill_id",
+            "missing": "skill_not_found",
+        }
+    return {
+        "list": studio.list_agents,
+        "load": studio.load_agent,
+        "save": studio.save_agent,
+        "delete": studio.delete_agent,
+        "duplicate": studio.duplicate_agent,
+        "id_key": "agent_id",
+        "missing": "agent_not_found",
+    }
+
+
+async def collection_route(request: Request, kind: str):
+    ops = _kind(kind)
+    if request.method == "GET":
+        rows = await run_in_threadpool(ops["list"])
+        return JSONResponse({"items": rows})
+
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    item_id = data.get(ops["id_key"])
+    if not _valid_id(item_id):
+        return _bad("bad_id")
+    try:
+        saved = await run_in_threadpool(ops["save"], data)
+    except studio.StudioError as exc:
+        return _bad(str(exc)[:200])
+    except Exception:  # noqa: BLE001
+        LOG.exception("%s save failed", kind)
+        return _bad("save_failed", 500)
+    return JSONResponse({"item": saved})
+
+
+async def item_route(request: Request, kind: str):
+    ops = _kind(kind)
+    item_id = request.path_params["item_id"]
+    if not _valid_id(item_id):
+        return _bad("bad_id")
+
+    if request.method == "GET":
+        item = await run_in_threadpool(ops["load"], item_id)
+        if item is None:
+            return _bad(ops["missing"], 404)
+        return JSONResponse({"item": item})
+
+    if request.method == "DELETE":
+        ok = await run_in_threadpool(ops["delete"], item_id)
+        if not ok:
+            return _bad(ops["missing"], 404)
+        return JSONResponse({"ok": True})
+
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    data[ops["id_key"]] = item_id
+    try:
+        saved = await run_in_threadpool(ops["save"], data)
+    except studio.StudioError as exc:
+        return _bad(str(exc)[:200])
+    except Exception:  # noqa: BLE001
+        LOG.exception("%s update failed", kind)
+        return _bad("save_failed", 500)
+    return JSONResponse({"item": saved})
+
+
+async def duplicate_route(request: Request, kind: str):
+    ops = _kind(kind)
+    item_id = request.path_params["item_id"]
+    if not _valid_id(item_id):
+        return _bad("bad_id")
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    new_id = data.get("id") or f"{item_id[:34]}_{secrets.token_hex(2)}"
+    if not _valid_id(new_id):
+        return _bad("bad_id")
+    try:
+        created = await run_in_threadpool(
+            ops["duplicate"], item_id, new_id, str(data.get("name") or "")
+        )
+    except studio.StudioError as exc:
+        return _bad(str(exc)[:200])
+    except Exception:  # noqa: BLE001
+        LOG.exception("%s duplicate failed", kind)
+        return _bad("duplicate_failed", 500)
+    return JSONResponse({"item": created})
+
+
+async def skills_collection(request: Request):
+    return await collection_route(request, "skills")
+
+
+async def skills_item(request: Request):
+    return await item_route(request, "skills")
+
+
+async def skills_duplicate(request: Request):
+    return await duplicate_route(request, "skills")
+
+
+async def agents_collection(request: Request):
+    return await collection_route(request, "agents")
+
+
+async def agents_item(request: Request):
+    return await item_route(request, "agents")
+
+
+async def agents_duplicate(request: Request):
+    return await duplicate_route(request, "agents")
+
+
+# ---------------------------------------------------------------------------
+# library
+# ---------------------------------------------------------------------------
+async def api_library(request: Request):
+    rows = await run_in_threadpool(rag.registry_volume_table)
+    chunks = sum(int(row.get("chunks") or 0) for row in rows)
+    return JSONResponse({"volumes": rows, "chunks": chunks})
+
+
+async def api_library_item(request: Request):
+    volume = request.path_params["volume"]
+    if not VOLUME_PATTERN.fullmatch(volume):
+        return _bad("bad_volume")
+    try:
+        removed = await run_in_threadpool(rag.remove_registry_volume, volume, None)
+        deleted = await run_in_threadpool(rag.delete_volume, volume, None)
+    except Exception:  # noqa: BLE001
+        LOG.exception("library delete failed")
+        return _bad("library_delete_failed", 500)
+    return JSONResponse({"removed": removed, "deleted": deleted})
+
+
+# ---------------------------------------------------------------------------
+# upload (SSE)
+# ---------------------------------------------------------------------------
+async def api_upload(request: Request):
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+        return _bad("too_large", 413)
+
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "filename"):
+        return _bad("no_file")
+    filename = str(upload.filename or "")
+    if not filename.lower().endswith(".pdf"):
+        return _bad("not_pdf")
+    data = await upload.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        return _bad("too_large", 413)
+    if not data:
+        return _bad("empty_file")
+
+    if not HEAVY_LOCK.acquire(blocking=False):
+        return _bad("busy", 409)
+
+    async def guarded():
+        yield _sse("status", {"stage": "saving"})
+        try:
+            stored, digest, safe_name = await run_in_threadpool(
+                rag.validate_and_store_pdf, filename, data
+            )
+        except Exception:  # noqa: BLE001
+            LOG.exception("storing upload failed")
+            yield _sse("error", {"code": "upload_rejected"})
+            yield _sse("done", {"ok": False})
+            return
+        iterator = rag.ingest_pdf(stored, source_filename=safe_name)
+        async for event in _async_events(iterator):
+            state = event.get("status")
+            if state == "progress":
+                yield _sse(
+                    "status",
+                    {"stage": event.get("stage") or "working", "detail": event.get("message", "")},
+                )
+            elif state in ("skipped", "error"):
+                yield _sse(state, {"code": state, "detail": event.get("message", "")})
+            elif state == "done":
+                yield _sse("done", {"ok": True, "detail": event.get("message", "")})
+
+    return LockedStream(guarded(), media_type="text/event-stream")
+
+
+# ---------------------------------------------------------------------------
+# app
+# ---------------------------------------------------------------------------
+routes = [
+    Route("/api/status", api_status, methods=["GET"]),
+    Route("/api/sessions", sessions_collection, methods=["GET", "POST"]),
+    Route("/api/sessions/{session_id}", session_item, methods=["PATCH", "DELETE"]),
+    Route("/api/sessions/{session_id}/messages", session_messages, methods=["GET"]),
+    Route("/api/chat", api_chat, methods=["POST"]),
+    Route("/api/skills", skills_collection, methods=["GET", "POST"]),
+    Route("/api/skills/{item_id}", skills_item, methods=["GET", "PUT", "DELETE"]),
+    Route("/api/skills/{item_id}/duplicate", skills_duplicate, methods=["POST"]),
+    Route("/api/agents", agents_collection, methods=["GET", "POST"]),
+    Route("/api/agents/{item_id}", agents_item, methods=["GET", "PUT", "DELETE"]),
+    Route("/api/agents/{item_id}/duplicate", agents_duplicate, methods=["POST"]),
+    Route("/api/library", api_library, methods=["GET"]),
+    Route("/api/library/{volume}", api_library_item, methods=["DELETE"]),
+    Route("/api/upload", api_upload, methods=["POST"]),
+]
+
+
+async def api_not_found(request: Request):
+    return _bad("not_found", 404)
+
+
+async def not_built(request: Request):
+    return Response(
+        "web/dist is missing. Run: cd web && npm run build", media_type="text/plain", status_code=503
+    )
+
+
+app = Starlette(
+    routes=routes
+    + [
+        Route("/api/{rest:path}", api_not_found, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
+        Mount("/", app=StaticFiles(directory=str(DIST_DIR), html=True))
+        if DIST_DIR.exists()
+        else Route("/{rest:path}", not_built, methods=["GET"]),
+    ],
+    middleware=[],  # Security is added below as raw ASGI so streaming stays intact.
+)
+app = SecurityMiddleware(app)
+
+
+def main() -> None:
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO)
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info", access_log=False)
+
+
+if __name__ == "__main__":
+    main()

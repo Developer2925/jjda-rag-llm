@@ -1,0 +1,20 @@
+{
+  "agent_id": "clinical_investigator_auditor",
+  "name": "徹底調査＆引用監査エージェント",
+  "description": "複数クエリでJJDA資料を横断検索し、初動トリアージを起草したうえで引用を監査する。",
+  "max_retrieval_loops": 2,
+  "steps": [
+    {
+      "type": "multi_query_search",
+      "label": "複数クエリ検索"
+    },
+    {
+      "type": "execute_skill",
+      "skill_id": "emergency_triage"
+    },
+    {
+      "type": "safety_citation_auditor",
+      "label": "引用監査"
+    }
+  ]
+}

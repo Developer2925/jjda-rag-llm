@@ -1,0 +1,502 @@
+"""server.py tests. Run: .venv/bin/python test_server.py
+
+No Ollama, no Qdrant, no models, no network: every engine call is faked.
+Covers the security boundary (Host/Origin/custom header), the single-job lock,
+id validation, chat SSE event order, upload cap and rejection, and headers.
+"""
+import json
+import sys
+import traceback
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+RESULTS = []
+
+
+def check(name):
+    def deco(fn):
+        try:
+            fn()
+            RESULTS.append((name, True, ""))
+            print(f"[PASS] {name}")
+        except Exception as exc:  # noqa: BLE001
+            RESULTS.append((name, False, repr(exc)))
+            print(f"[FAIL] {name}: {exc!r}")
+            traceback.print_exc(limit=2)
+        return fn
+
+    return deco
+
+
+def sse_events(body: str):
+    events = []
+    for block in body.strip().split("\n\n"):
+        name = None
+        data = None
+        for line in block.splitlines():
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                data = line[6:]
+        if name:
+            events.append((name, json.loads(data) if data else None))
+    return events
+
+
+# ---------------------------------------------------------------------------
+# Fakes: same call shapes as the real engines.
+# ---------------------------------------------------------------------------
+class FakeMDB:
+    def __init__(self):
+        self.appended = []
+        self.created = 0
+        self.titles = []
+
+    def create_session(self, title, affected_party="patient"):
+        self.created += 1
+        self.titles.append(title)
+        return "sess_new"
+
+    def list_sessions(self):
+        return [{"id": "sess_1", "title": "Fall", "affected_party": "patient"}]
+
+    def get_session(self, session_id):
+        return {"id": session_id} if session_id == "sess_1" else None
+
+    def rename_session(self, session_id, title):
+        return None
+
+    def set_session_party(self, session_id, party):
+        return None
+
+    def delete_session(self, session_id):
+        return None
+
+    def get_messages(self, session_id):
+        return [{"role": "user", "content": "転倒しました", "ts": "t"}]
+
+    def append_message(self, session_id, role, content, **kw):
+        self.appended.append((session_id, role, content))
+        return "msg_1"
+
+    def scrub_pii(self, text):
+        return text.replace("090-1234-5678", "[phone]")
+
+    def build_prompt_messages(self, history, hits, skill=None, follow_up=False):
+        return [{"role": "user", "content": "prompt"}]
+
+    def call_ollama(self, model, messages, temperature=0.0, timeout=300):
+        self.ollama_calls = getattr(self, "ollama_calls", 0) + 1
+        return "1. インシデント分類\n- 回答"
+
+    def grounding_notice(self, answer, passages):
+        return ""
+
+    def get_system_status(self):
+        return {"free_gb": 80.0, "ram_used_gb": 9.0, "ram_total_gb": 16.0}
+
+    def ollama_models_installed(self):
+        return ["qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b", "llama3:8b"]
+
+    def session_has_first_turn(self, session_id):
+        return True
+
+    DEFAULT_MODEL = "qwen3:8b"
+    MODEL_CHOICES = ["qwen3:8b", "qwen2.5:7b"]
+
+
+class FakeRAG:
+    empty = False
+
+    def hybrid_search(self, query, top_k=5, affected_party_filter="all", recency_boost=0.0):
+        if self.empty:
+            return []
+        return [
+            {
+                "id": "p1",
+                "score": 0.82,
+                "payload": {
+                    "volume": "79",
+                    "issue": "03",
+                    "page": 12,
+                    "article_title": "転倒事故",
+                    "source_file": "vol79.pdf",
+                    "text": "転倒後は頭部打撲の有無を確認する。",
+                    "affected_party": "patient",
+                },
+            }
+        ]
+
+    def build_followup_query(self, first, latest):
+        return f"{first} {latest}"
+
+    def collection_count(self):
+        return 1531
+
+    def registry_volume_table(self):
+        return [{"volume": "79", "issue": "03", "filename": "v79.pdf", "chunks": 412}]
+
+    def remove_registry_volume(self, volume, issue=None):
+        return 1
+
+    def delete_volume(self, volume, issue=None):
+        return 412
+
+    def validate_and_store_pdf(self, filename, data):
+        return Path("/tmp/stored.pdf"), "hash123", filename
+
+    def ingest_pdf(self, path, volume="", issue="", force=False, source_filename=""):
+        yield {"status": "progress", "stage": "ocr", "message": "page 1"}
+        yield {"status": "done", "message": "registered", "chunks": 2}
+
+
+class FakeStudio:
+    def __init__(self):
+        self.saved = []
+
+    def is_valid_id(self, value):
+        import re
+
+        return isinstance(value, str) and bool(re.fullmatch(r"[a-z0-9_]{1,40}", value))
+
+    def list_skills(self):
+        return [{"skill_id": "fall_response", "name": "Fall response"}]
+
+    def load_skill(self, skill_id):
+        if skill_id == "fall_response":
+            return {"skill_id": skill_id, "affected_party_filter": "patient", "recency_boost": 0.2}
+        return None
+
+    def save_skill(self, data):
+        self.saved.append(data)
+        return data
+
+    def delete_skill(self, skill_id):
+        return True
+
+    def duplicate_skill(self, skill_id, new_id, new_name=""):
+        return {"skill_id": new_id}
+
+    def list_agents(self):
+        return [{"agent_id": "clinical_investigator", "name": "Clinical"}]
+
+    def load_agent(self, agent_id):
+        if agent_id == "clinical_investigator":
+            return {"agent_id": agent_id, "name": "Clinical", "steps": []}
+        return None
+
+    def save_agent(self, data):
+        return data
+
+    def delete_agent(self, agent_id):
+        return True
+
+    def duplicate_agent(self, agent_id, new_id, new_name=""):
+        return {"agent_id": new_id}
+
+    def run_agent(self, agent, history, model, should_cancel=None):
+        yield {"status": "progress", "message": "step 1"}
+        yield {
+            "status": "done",
+            "answer": "エージェント回答",
+            "citations": [{"volume": "79", "page": 12}],
+            "trace": [{"step": 1, "type": "multi_query_search"}],
+        }
+
+
+def fresh_client():
+    import server
+
+    server.mdb = FakeMDB()
+    server.rag = FakeRAG()
+    server.studio = FakeStudio()
+    server.MAX_UPLOAD_BYTES = 1_000_000
+    return server, TestClient(server.app, base_url="http://127.0.0.1:8600")
+
+
+ORIGIN = {"Origin": "http://127.0.0.1:8600", "X-JJDA": "1"}
+
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+@check("a. GET /api/status returns system, models, count")
+def _():
+    server, client = fresh_client()
+    r = client.get("/api/status")
+    assert r.status_code == 200, r.status_code
+    body = r.json()
+    assert body["models"] == ["qwen3:8b", "qwen2.5:7b"], body
+    assert body["count"] == 1531, body
+    assert body["system"]["free_gb"] == 80.0, body
+
+
+@check("b. Host guard rejects a foreign Host header")
+def _():
+    server, client = fresh_client()
+    r = client.get("/api/status", headers={"Host": "evil.example"})
+    assert r.status_code == 403, r.status_code
+    r = client.get("/api/status", headers={"Host": "127.0.0.1:9999"})
+    assert r.status_code == 403, r.status_code
+
+
+@check("c. Non-GET without Origin is 403; wrong Origin is 403")
+def _():
+    server, client = fresh_client()
+    r = client.post("/api/sessions", json={"title": "x"})
+    assert r.status_code == 403, ("no origin", r.status_code)
+    r = client.post(
+        "/api/sessions", json={"title": "x"}, headers={"Origin": "http://evil.example", "X-JJDA": "1"}
+    )
+    assert r.status_code == 403, ("bad origin", r.status_code)
+
+
+@check("d. Non-GET without X-JJDA is 403; with both headers is 200")
+def _():
+    server, client = fresh_client()
+    r = client.post("/api/sessions", json={"title": "x"}, headers={"Origin": "http://127.0.0.1:8600"})
+    assert r.status_code == 403, ("no header", r.status_code)
+    r = client.post("/api/sessions", json={"title": "x"}, headers=ORIGIN)
+    assert r.status_code == 200, r.status_code
+    assert r.json()["id"] == "sess_new", r.json()
+
+
+@check("e. Busy lock returns 409 busy")
+def _():
+    server, client = fresh_client()
+    assert server.HEAVY_LOCK.acquire(blocking=False)
+    try:
+        r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b"}, headers=ORIGIN)
+        assert r.status_code == 409, r.status_code
+        assert r.json() == {"error": "busy"}, r.json()
+    finally:
+        server.HEAVY_LOCK.release()
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b"}, headers=ORIGIN)
+    assert r.status_code == 200, r.status_code
+
+
+@check("f. Invalid ids rejected before touching the engines")
+def _():
+    server, client = fresh_client()
+    for bad in ("BAD_ID", "a" * 41, "a b"):
+        r = client.get(f"/api/skills/{bad}")
+        assert r.status_code == 400, (bad, r.status_code)
+        r = client.delete(f"/api/agents/{bad}", headers=ORIGIN)
+        assert r.status_code == 400, (bad, r.status_code)
+
+
+@check("g. /api/chat SSE order: status retrieving, citations, status generating, answer, done")
+def _():
+    server, client = fresh_client()
+    r = client.post(
+        "/api/chat",
+        json={"text": "待合室で転倒しました", "model": "qwen3:8b", "skill_id": "fall_response"},
+        headers=ORIGIN,
+    )
+    assert r.status_code == 200, r.status_code
+    events = sse_events(r.text)
+    names = [n for n, _ in events]
+    assert names == ["status", "citations", "status", "answer", "done"], names
+    assert events[0][1]["stage"] == "retrieving", events[0]
+    assert events[2][1]["stage"] == "generating", events[2]
+    assert events[1][1]["citations"][0]["volume"] == "79", events[1]
+    assert "affected_party" in events[1][1]["citations"][0], events[1]
+    assert "インシデント" in events[3][1]["text"], events[3]
+    assert events[4][1]["session_id"] == "sess_new", events[4]
+    assert server.mdb.appended[0][1] == "user"
+    assert server.mdb.appended[-1][1] == "assistant"
+
+
+@check("h. /api/chat surfaces an error event when the model fails")
+def _():
+    server, client = fresh_client()
+
+    def boom(*a, **kw):
+        raise server.mdb.OllamaError("ollama down")
+
+    server.mdb.OllamaError = type("OllamaError", (Exception,), {})
+    server.mdb.call_ollama = boom
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b"}, headers=ORIGIN)
+    names = [n for n, _ in sse_events(r.text)]
+    assert "error" in names, names
+    assert names[-1] == "done", names
+
+
+@check("i. Agent path streams status, citations, answer, done")
+def _():
+    server, client = fresh_client()
+    r = client.post(
+        "/api/chat",
+        json={"text": "転倒", "model": "qwen3:8b", "agent_id": "clinical_investigator"},
+        headers=ORIGIN,
+    )
+    events = sse_events(r.text)
+    names = [n for n, _ in events]
+    assert names[-1] == "done", names
+    answers = [d for n, d in events if n == "answer"]
+    assert answers and answers[0]["text"] == "エージェント回答", answers
+
+
+@check("j. Upload over the cap is 413, non-PDF is 400, PDF streams done")
+def _():
+    server, client = fresh_client()
+    server.MAX_UPLOAD_BYTES = 4096
+    big = b"%PDF-1.4" + b"x" * 8000
+    r = client.post(
+        "/api/upload", files={"file": ("big.pdf", big, "application/pdf")}, headers=ORIGIN
+    )
+    assert r.status_code == 413, r.status_code
+    r = client.post(
+        "/api/upload",
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+        headers=ORIGIN,
+    )
+    assert r.status_code == 400, r.status_code
+    r = client.post(
+        "/api/upload",
+        files={"file": ("v79.pdf", b"%PDF-1.4 small", "application/pdf")},
+        headers=ORIGIN,
+    )
+    assert r.status_code == 200, r.status_code
+    names = [n for n, _ in sse_events(r.text)]
+    assert names[-1] == "done", names
+
+
+@check("k. Security headers present, no CORS, no-store on /api")
+def _():
+    server, client = fresh_client()
+    r = client.get("/api/status")
+    csp = r.headers.get("content-security-policy", "")
+    assert "default-src 'self'" in csp, csp
+    assert "frame-ancestors 'none'" in csp, csp
+    assert r.headers.get("x-content-type-options") == "nosniff"
+    assert r.headers.get("referrer-policy") == "no-referrer"
+    assert r.headers.get("cache-control") == "no-store"
+    assert not any(k.lower().startswith("access-control") for k in r.headers)
+
+
+@check("l. Library list and delete use validated ids")
+def _():
+    server, client = fresh_client()
+    r = client.get("/api/library")
+    assert r.status_code == 200 and r.json()["volumes"][0]["volume"] == "79", r.text
+    r = client.delete("/api/library/79", headers=ORIGIN)
+    assert r.status_code == 200, r.status_code
+    r = client.delete("/api/library/9%3Bdrop", headers=ORIGIN)
+    assert r.status_code == 400, r.status_code
+
+
+@check("m. New-session title is built from scrubbed text, never raw PII")
+def _():
+    server, client = fresh_client()
+    r = client.post("/api/chat", json={"text": "090-1234-5678 転倒"}, headers=ORIGIN)
+    assert r.status_code == 200, r.status_code
+    assert server.mdb.titles == ["[phone] 転倒"], server.mdb.titles
+
+
+@check("n. Busy lock is released when the client drops before the stream starts")
+def _():
+    import asyncio
+
+    server, _client = fresh_client()
+    body = json.dumps({"text": "転倒"}).encode()
+    sent = {"done": False}
+
+    async def receive():
+        if not sent["done"]:
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        raise OSError("client gone")
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "POST", "path": "/api/chat", "raw_path": b"/api/chat",
+        "query_string": b"", "root_path": "", "scheme": "http", "server": ("127.0.0.1", 8600),
+        "client": ("127.0.0.1", 5555),
+        "headers": [
+            (b"host", b"127.0.0.1:8600"), (b"origin", b"http://127.0.0.1:8600"),
+            (b"x-jjda", b"1"), (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+    }
+    try:
+        asyncio.run(server.app(scope, receive, send))
+    except BaseException:  # noqa: BLE001
+        pass
+    got = server.HEAVY_LOCK.acquire(blocking=False)
+    if got:
+        server.HEAVY_LOCK.release()
+    assert got, "HEAVY_LOCK leaked: every later chat/upload would get 409"
+
+
+@check("o. Oversized chat text and malformed JSON are 400, not 500")
+def _():
+    server, client = fresh_client()
+    r = client.post("/api/chat", json={"text": "あ" * 20001}, headers=ORIGIN)
+    assert r.status_code == 400, r.status_code
+    r = client.post("/api/chat", content=b"{not json", headers={**ORIGIN, "Content-Type": "application/json"})
+    assert r.status_code == 400, r.status_code
+    r = client.post("/api/sessions", content=b"{not json", headers={**ORIGIN, "Content-Type": "application/json"})
+    assert r.status_code == 400, r.status_code
+
+
+@check("p. CSP pins base-uri, form-action and object-src")
+def _():
+    server, client = fresh_client()
+    csp = client.get("/api/status").headers["content-security-policy"]
+    for part in ("base-uri 'none'", "form-action 'none'", "object-src 'none'"):
+        assert part in csp, (part, csp)
+
+
+@check("q. Duplicate without an explicit id generates an id the engine accepts")
+def _():
+    import re
+
+    server, client = fresh_client()
+    for kind, src in (("skills", "fall_response"), ("agents", "clinical_investigator")):
+        r = client.post(f"/api/{kind}/{src}/duplicate", json={}, headers=ORIGIN)
+        assert r.status_code == 200, (kind, r.status_code, r.text)
+        item = r.json()["item"]
+        new_id = item.get("skill_id") or item.get("agent_id")
+        assert re.fullmatch(r"[a-z0-9_]{1,40}", new_id), new_id
+
+
+@check("r. Real studio_engine provides every function the skills/agents routes call")
+def _():
+    import studio_engine
+
+    for name in (
+        "list_skills", "load_skill", "save_skill", "delete_skill", "duplicate_skill",
+        "list_agents", "load_agent", "save_agent", "delete_agent", "duplicate_agent",
+    ):
+        assert callable(getattr(studio_engine, name, None)), name
+
+
+@check("s. No retrieved sources: the model is not called and no answer is invented")
+def _():
+    server, client = fresh_client()
+    server.rag.empty = True
+    r = client.post("/api/chat", json={"text": "転倒しました"}, headers=ORIGIN)
+    assert r.status_code == 200, r.status_code
+    events = sse_events(r.text)
+    answer = next(d for n, d in events if n == "answer")["text"]
+    assert getattr(server.mdb, "ollama_calls", 0) == 0, "model was called without sources"
+    assert "該当" in answer, answer
+    assert [n for n, _ in events][-1] == "done", events
+
+
+def main():
+    failed = [name for name, ok, _ in RESULTS if not ok]
+    print()
+    print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
+    if failed:
+        print("failed:", ", ".join(failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

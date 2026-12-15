@@ -1,0 +1,25 @@
+# --- JJDA RAG: local-only runtime artefacts ---
+# These hold incident text (APPI-sensitive) — never commit them.
+chat_sessions.db
+chat_sessions.db-wal
+chat_sessions.db-shm
+qdrant_db/
+data/
+hf_cache/
+streamlit.log
+pip_install.log
+.venv/
+__pycache__/
+*.pyc
+legacy/
+*.tmp
+
+# --- front end / tooling ---
+node_modules/
+web/dist/
+*.log
+.DS_Store
+.env
+.env.*
+# instruction messages written for OpenCode; not part of the product
+web/APPROVAL-*.txt

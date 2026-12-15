@@ -1,0 +1,137 @@
+/* Chat-assistant look: white canvas, quiet grey sidebar, centred 780px column, plain assistant text,
+   grey user bubbles, rounded input. Static file, no user content, no external fonts or images. */
+:root {
+  --ink: #1F2329; --muted: #8F959E; --line: #E8E9EB; --soft: #F4F5F7; --side: #F7F7F8;
+  --hover: #ECEDEF; --accent: oklch(0.6204 0.195 253.83); /* HeroUI v3 default accent */
+}
+/* Text elements only: never spans, so the Material icon font keeps working. */
+.stApp, .stApp :is(p, label, input, textarea, h1, h2, h3, h4, li, summary, th, td, a) {
+  font-family: "SF Pro Text", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP",
+               "Helvetica Neue", Arial, sans-serif;
+}
+[data-testid="stHeader"] { background: transparent; }
+[data-testid="stMainBlockContainer"] { max-width: 780px; padding-top: 1.5rem; padding-bottom: 7rem; }
+[data-testid="stSidebar"] { background: var(--side); border-right: 1px solid var(--line); }
+[data-testid="stSidebar"] [data-testid="stSidebarContent"] { padding-top: .5rem; }
+
+/* brand */
+.brand { font-size: 18px; font-weight: 650; letter-spacing: -0.01em; margin: 4px 0 0; }
+.brand-sub { font-size: 12px; color: var(--muted); margin: 2px 0 14px; }
+
+/* sidebar buttons */
+[data-testid="stSidebar"] .stButton > button {
+  border-radius: 8px; border: 1px solid var(--line); background: #fff; color: var(--ink);
+  font-weight: 500; justify-content: flex-start; box-shadow: none;
+}
+[data-testid="stSidebar"] .stButton > button:hover { background: var(--hover); border-color: var(--line); }
+[class*="st-key-sess_"] button, [class*="st-key-sessact_"] button {
+  background: transparent !important; border: none !important; font-weight: 400 !important;
+  padding: 7px 10px !important; min-height: 0 !important; justify-content: flex-start !important;
+}
+[class*="st-key-sess_"] button:hover { background: var(--hover) !important; }
+[class*="st-key-sessact_"] button { background: #E9EBEE !important; font-weight: 550 !important; }
+[class*="st-key-sess_"] button p, [class*="st-key-sessact_"] button p {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; width: 100%;
+}
+.side-label { font-size: 12px; color: var(--muted); margin: 16px 0 4px 2px; }
+[data-testid="stSidebar"] [data-testid="stExpander"] { border: none; background: transparent; }
+[data-testid="stSidebar"] [data-testid="stExpander"] summary { padding-left: 2px; color: #4E5969; }
+
+/* tabs as quiet top navigation */
+[data-baseweb="tab-list"] { gap: 4px; border-bottom: 1px solid var(--line); }
+[data-baseweb="tab"] { padding: 8px 12px; background: transparent; color: var(--muted); font-size: 14px; }
+[data-baseweb="tab"][aria-selected="true"] { color: var(--ink); font-weight: 600; }
+[data-baseweb="tab-highlight"] { background: var(--ink); height: 2px; }
+[data-baseweb="tab-border"] { display: none; }
+
+/* hero (empty state) */
+.hero { text-align: center; margin: 14vh 0 26px; }
+.hero h1 { font-size: 28px; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 8px; padding: 0; }
+.hero p { font-size: 14.5px; color: var(--muted); margin: 0; }
+[class*="st-key-chip_"] button {
+  background: #fff; border: 1px solid var(--line); border-radius: 12px; color: #4E5969;
+  font-size: 13px; line-height: 1.45; text-align: left; justify-content: flex-start;
+  min-height: 66px; height: auto; padding: 12px 14px; box-shadow: none; white-space: normal;
+}
+[class*="st-key-chip_"] button:hover { background: var(--soft); border-color: #DADCE0; color: var(--ink); }
+.chip-note { text-align: center; font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+/* messages: assistant plain, user in a grey bubble on the right */
+[data-testid="stChatMessage"] { background: transparent; padding: 10px 0; gap: 12px; }
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) { flex-direction: row-reverse; }
+[data-testid="stChatMessageAvatarUser"] { display: none; }
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"] {
+  background: var(--soft); border-radius: 16px; padding: 10px 16px; max-width: 82%; width: fit-content;
+}
+[data-testid="stChatMessageAvatarAssistant"] { background: transparent; color: var(--ink); }
+[data-testid="stChatMessageContent"] { font-size: 15px; line-height: 1.7; }
+[data-testid="stExpander"] { border: 1px solid var(--line); border-radius: 10px; }
+
+/* input */
+[data-testid="stBottom"] > div { background: #fff; }
+[data-testid="stChatInput"] {
+  border: 1px solid #E3E5E8; border-radius: 18px; background: #fff;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+}
+[data-testid="stChatInput"]:focus-within { border-color: var(--accent); }
+[data-testid="stChatInput"] textarea { font-size: 15px; }
+[data-testid="stChatInputSubmitButton"] { background: var(--accent); color: #fff; border-radius: 50%; }
+[data-testid="stChatInputSubmitButton"]:disabled { background: #E3E5E8; color: #fff; }
+
+/* primary buttons: flat dark */
+.stButton > button[kind="primary"], [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"] {
+  background: var(--ink); color: #fff; border: none; border-radius: 8px; box-shadow: none;
+}
+.stButton > button[kind="primary"]:hover, [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"]:hover {
+  background: #3A3F47; color: #fff;
+}
+[data-baseweb="select"] > div, [data-baseweb="input"], [data-baseweb="textarea"] { border-radius: 12px; } /* HeroUI field radius = 1.5 x 8px */
+
+/* chips: wrap text instead of ellipsis */
+[class*="st-key-chip_"] button p { white-space: normal; overflow: visible; text-overflow: clip; text-align: left; }
+/* sidebar navigation */
+[class*="st-key-nav_"] button, [class*="st-key-navact_"] button {
+  background: transparent !important; border: none !important; font-weight: 400 !important;
+  padding: 7px 10px !important; min-height: 0 !important; justify-content: flex-start !important;
+}
+[class*="st-key-nav_"] button:hover { background: var(--hover) !important; }
+[class*="st-key-navact_"] button { background: #E9EBEE !important; font-weight: 550 !important; }
+
+/* ---- v2: framed workspace like a desktop chat client ---- */
+[data-testid="stAppViewContainer"] { background: #F5F5F6; }
+[data-testid="stSidebar"] { background: #F5F5F6; border-right: none; }
+[data-testid="stMain"] {
+  background: #fff; border: 1px solid #ECECEE; border-radius: 18px; margin: 8px 8px 8px 0;
+  height: calc(100vh - 16px);
+}
+[data-testid="stBottom"] > div { background: #fff; border-radius: 0 0 18px 18px; }
+[data-testid="stHeader"] { background: transparent; }
+
+/* New chat: the highlighted first row */
+.st-key-new_chat button { background: #E9EBEE !important; border: none !important; font-weight: 550 !important; }
+.st-key-new_chat button:hover { background: #E1E3E7 !important; }
+
+/* home: big wordmark + composer card + pill chips */
+.hero { margin: 13vh 0 22px; }
+.hero .wordmark { font-size: 56px; font-weight: 800; letter-spacing: -0.04em; line-height: 1; display: inline-flex; align-items: flex-start; gap: 6px; }
+.hero .badge { font-size: 11px; font-weight: 700; letter-spacing: .04em; background: var(--ink); color: #fff; border-radius: 999px; padding: 3px 9px; margin-top: 2px; }
+.hero p { margin-top: 14px; }
+[data-testid="stForm"] {
+  border: 1px solid #ECECEE; border-radius: 24px; background: #fff; padding: 14px 18px 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.05);
+}
+[data-testid="stForm"] textarea { border: none !important; box-shadow: none !important; background: transparent !important; font-size: 16px; padding: 4px 2px; }
+[data-testid="stForm"] [data-testid="stTextAreaRootElement"], [data-testid="stForm"] [data-baseweb="textarea"], [data-testid="stForm"] [data-baseweb="base-input"] { border: none !important; background: transparent !important; box-shadow: none !important; }
+[data-testid="stForm"] [data-baseweb="select"] > div { border: none; background: transparent; box-shadow: none; font-size: 13.5px; color: #4E5969; min-height: 34px; }
+[data-testid="stForm"] [data-baseweb="select"] > div:hover { background: var(--soft); }
+[data-testid="stForm"] [data-testid="stFormSubmitButton"] button { border-radius: 50%; width: 38px; height: 38px; min-height: 38px; padding: 0; background: var(--ink); }
+[class*="st-key-chip_"] button { border-radius: 999px; min-height: 40px; padding: 8px 14px; justify-content: center; }
+[class*="st-key-chip_"] button p { text-align: center; white-space: normal; line-height: 1.3; font-size: 12.5px; }
+.chip-note { margin-top: 10px; }
+[data-testid="stChatInput"] { border-radius: 24px; }
+
+/* sidebar nav rows: left-aligned icon + label */
+[class*="st-key-nav_"] button > div, [class*="st-key-navact_"] button > div,
+[class*="st-key-sess_"] button > div, [class*="st-key-sessact_"] button > div,
+.st-key-new_chat button > div { justify-content: flex-start !important; width: 100%; }
+[class*="st-key-nav_"] button p, [class*="st-key-navact_"] button p { text-align: left; }

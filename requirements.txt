@@ -1,0 +1,8 @@
+torch
+torchvision
+yomitoku
+qdrant-client
+FlagEmbedding
+einops
+accelerate
+streamlit

@@ -1,0 +1,178 @@
+import { useEffect, useRef, useState } from "react";
+import { Alert, Button, Chip, Skeleton, Spinner, Surface } from "@heroui/react";
+import { FilePdf, Sparkle } from "@phosphor-icons/react";
+import ReactMarkdown from "react-markdown";
+import { Composer } from "../components/Composer";
+import { SourceDrawer } from "../components/SourceDrawer";
+import { fmt, t, type Lang } from "../i18n";
+import type { Citation } from "../api";
+import type { ChatState } from "../useChat";
+
+type Props = {
+  lang: Lang;
+  chat: ChatState;
+  title: string;
+  skillName: string | null;
+  onSend: (text: string) => void;
+  onOpenLibrary: () => void;
+};
+
+function chipLabel(c: Citation) {
+  return `vol.${c.volume ?? "?"} · p.${c.page ?? "?"}`;
+}
+
+function useElapsed(startedAt: number | null) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAt === null) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  return startedAt === null ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
+}
+
+export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary }: Props) {
+  const [text, setText] = useState("");
+  const [active, setActive] = useState<Citation | null>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const elapsed = useElapsed(chat.startedAt);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "end" });
+  }, [chat.messages.length, chat.busy, chat.error]);
+
+  const send = () => {
+    const trimmed = text.trim();
+    if (!trimmed || chat.busy) return;
+    onSend(trimmed);
+    setText("");
+  };
+
+  return (
+    <main className="flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
+      <header className="flex items-center justify-between gap-4 px-6 py-4">
+        <h1 className="truncate text-[17px] font-semibold">{title}</h1>
+        {skillName ? (
+          <Chip variant="secondary">
+            <Sparkle size={14} />
+            <Chip.Label>{skillName}</Chip.Label>
+          </Chip>
+        ) : null}
+      </header>
+
+      <div className="flex-1 overflow-y-auto px-6">
+        <div className="mx-auto flex w-full max-w-[720px] flex-col gap-8 pb-6 pt-2">
+          {chat.messages.map((m, index) =>
+            m.role === "user" ? (
+              <div key={index} className="flex justify-end">
+                <Surface
+                  variant="tertiary"
+                  className="max-w-[85%] whitespace-pre-wrap rounded-[14px] px-4 py-3 text-[15px] leading-[26px]"
+                >
+                  {m.content}
+                </Surface>
+              </div>
+            ) : (
+              <section key={index} className="flex flex-col gap-3">
+                <div className="flex items-center gap-2 text-[13px] font-medium">
+                  <Sparkle size={16} className="text-[var(--accent)]" />
+                  {t(lang, "assistant")}
+                </div>
+                <div className="answer">
+                  {/* Model output is untrusted (PDF text can steer it): no links, no images. */}
+                  <ReactMarkdown disallowedElements={["a", "img"]} unwrapDisallowed>
+                    {m.content}
+                  </ReactMarkdown>
+                </div>
+                {m.citations?.length ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12px] text-[var(--muted)]">{t(lang, "sources")}</span>
+                    {m.citations.map((c, i) => (
+                      <Button
+                        key={i}
+                        size="sm"
+                        variant="outline"
+                        className="rounded-xl"
+                        onPress={() => setActive(c)}
+                      >
+                        <FilePdf size={16} />
+                        {chipLabel(c)}
+                      </Button>
+                    ))}
+                  </div>
+                ) : null}
+              </section>
+            ),
+          )}
+
+          {chat.busy ? (
+            <section className="flex flex-col gap-3" aria-live="polite">
+              <div className="flex items-center gap-2 text-[13px] font-medium">
+                <Sparkle size={16} className="text-[var(--accent)]" />
+                {t(lang, "assistant")}
+              </div>
+              <div className="flex flex-col gap-3">
+                <Skeleton className="h-3 w-full rounded-lg" />
+                <Skeleton className="h-3 w-[92%] rounded-lg" />
+                <Skeleton className="h-3 w-[60%] rounded-lg" />
+                <Skeleton className="h-3 w-[85%] rounded-lg" />
+              </div>
+              <p className="text-[12px] text-[var(--muted)]">
+                {chat.stage === "retrieving"
+                  ? `${t(lang, "retrieving")} ${elapsed}s`
+                  : fmt(t(lang, "generating"), { model: chat.model, s: elapsed })}
+              </p>
+            </section>
+          ) : null}
+
+          {chat.error === "offline" ? (
+            <Alert status="warning">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Title>{t(lang, "offlineTitle")}</Alert.Title>
+                <Alert.Description>{t(lang, "offlineBody")}</Alert.Description>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+          {chat.error === "busy" ? (
+            <Alert>
+              <Alert.Indicator>
+                <Spinner size="sm" />
+              </Alert.Indicator>
+              <Alert.Content>
+                <Alert.Title>{t(lang, "busyTitle")}</Alert.Title>
+                <Alert.Description>{t(lang, "busyBody")}</Alert.Description>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+          {chat.error === "too_long" || chat.error === "fail" ? (
+            <Alert status="danger">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Title>{t(lang, "failTitle")}</Alert.Title>
+                <Alert.Description>
+                  {chat.error === "too_long" ? t(lang, "tooLong") : t(lang, "failBody")}
+                </Alert.Description>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+          <div ref={endRef} />
+        </div>
+      </div>
+
+      <div className="px-6 pb-4 pt-2">
+        <div className="mx-auto w-full max-w-[720px]">
+          <Composer lang={lang} value={text} onChange={setText} onSend={send} busy={chat.busy} compact />
+          <p className="mt-2 text-center text-[12px] text-[var(--muted)]">{t(lang, "disclaimer")}</p>
+        </div>
+      </div>
+
+      <SourceDrawer
+        lang={lang}
+        citation={active}
+        onClose={() => setActive(null)}
+        onOpenLibrary={onOpenLibrary}
+      />
+    </main>
+  );
+}
