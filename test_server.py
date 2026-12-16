@@ -552,6 +552,25 @@ def _():
     assert not problems, problems
 
 
+@check("v. Real uuid4 session ids work on every session route; junk ids are refused")
+def _():
+    import uuid
+
+    server, client = fresh_client()
+    sid = str(uuid.uuid4())  # what memory_db.create_session really returns
+    r = client.get(f"/api/sessions/{sid}/messages")
+    assert r.status_code == 200, (r.status_code, r.text)
+    r = client.patch(f"/api/sessions/{sid}", json={"title": "x"}, headers=ORIGIN)
+    assert r.status_code == 200, (r.status_code, r.text)
+    r = client.delete(f"/api/sessions/{sid}", headers=ORIGIN)
+    assert r.status_code == 200, (r.status_code, r.text)
+    r = client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert r.status_code == 200, (r.status_code, r.text)
+    for bad in ("abc", "..%2f..", "B4A2C702-7674-4B41-A4F9-79FE1FB911E4", sid + "0", "sess_1"):
+        r = client.get(f"/api/sessions/{bad}/messages")
+        assert r.status_code in (400, 404), (bad, r.status_code)
+
+
 def main():
     failed = [name for name, ok, _ in RESULTS if not ok]
     print()

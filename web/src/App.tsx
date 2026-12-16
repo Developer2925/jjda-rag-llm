@@ -20,6 +20,7 @@ import {
   type Status,
 } from "./api";
 import { t, type Lang } from "./i18n";
+import { formatRoute, parseRoute, type Route } from "./route";
 import { useChat } from "./useChat";
 
 const THEME_KEY = "jjda.theme";
@@ -38,7 +39,8 @@ function readLang(): Lang {
 export default function App() {
   const [lang, setLang] = useState<Lang>(readLang);
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
-  const [view, setView] = useState<View>("chat");
+  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
+  const view = route.view;
   const [menuOpen, setMenuOpen] = useState(false);
   const [status, setStatus] = useState<Status | null>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
@@ -81,13 +83,60 @@ export default function App() {
   const models = status?.models?.length ? status.models : DEFAULT_MODELS;
   const hasChat = chat.state.messages.length > 0;
 
-  const go = (next: View) => {
-    setView(next);
+  // The URL hash is the source of truth for the screen; state follows it.
+  useEffect(() => {
+    const onHash = () => setRoute(parseRoute(window.location.hash));
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const navigate = (next: Route, replace = false) => {
     setMenuOpen(false);
+    const hash = formatRoute(next);
+    if (replace) {
+      window.history.replaceState(null, "", hash);
+      setRoute(next);
+    } else {
+      window.location.hash = hash; // hashchange updates the route
+    }
   };
 
+  // Route -> chat: load the session in the URL, or clear for #/.
+  const { open: openChat, reset: resetChat } = chat;
+  const activeId = chat.state.sessionId;
+  useEffect(() => {
+    if (route.view !== "chat") return;
+    if (route.sessionId) {
+      if (route.sessionId === activeId) return;
+      const wanted = route.sessionId;
+      openChat(wanted)
+        .then((count) => {
+          if (!count) throw new Error("empty");
+        })
+        .catch(() => {
+          resetChat();
+          setRoute({ view: "chat", sessionId: null });
+          window.history.replaceState(null, "", formatRoute({ view: "chat", sessionId: null }));
+        });
+    } else if (activeId) {
+      resetChat();
+    }
+    // Only a route change may load or clear a chat; activeId is read at that moment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route]);
+
+  // Chat -> route: a first message creates a session; pin its id into the URL.
+  useEffect(() => {
+    if (activeId && view === "chat" && route.sessionId !== activeId) {
+      navigate({ view: "chat", sessionId: activeId }, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
+
+  const go = (next: View) =>
+    navigate({ view: next, sessionId: next === "chat" ? activeId : null });
+
   const sendFromHome = (text: string, skillId: string | null, model: string) => {
-    setView("chat");
     void chat.send(text, skillId, model);
   };
 
@@ -108,17 +157,17 @@ export default function App() {
       onView={go}
       onNewChat={() => {
         chat.reset();
-        go("chat");
+        navigate({ view: "chat", sessionId: null });
       }}
-      onOpenSession={(id) => {
-        void chat.open(id);
-        go("chat");
-      }}
+      onOpenSession={(id) => navigate({ view: "chat", sessionId: id })}
       onDeleteSession={(id) => {
         void deleteSession(id)
           .catch(() => undefined)
           .then(() => {
-            if (id === chat.state.sessionId) chat.reset();
+            if (id === chat.state.sessionId) {
+              chat.reset();
+              navigate({ view: "chat", sessionId: null });
+            }
             return reloadSessions();
           });
       }}

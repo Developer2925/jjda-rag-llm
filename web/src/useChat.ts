@@ -91,6 +91,7 @@ export function useChat(onSessionsChanged: () => void) {
     sessionRef.current = id;
     const messages = await getMessages(id);
     setState({ ...EMPTY, sessionId: id, messages, skillId: skillFromMessages(messages) });
+    return messages.length;
   }, []);
 
   const reset = useCallback(() => {

@@ -126,3 +126,19 @@ body {
 .answer ol { list-style: decimal; padding-inline-start: 1.25rem; }
 .answer li::marker { color: var(--muted); }
 .answer strong { font-weight: 600; }
+
+/* Text fields: no focus ring (user request, decision log 10). HeroUI draws the ring as a 2px
+   box-shadow from the --tw-ring-* variables; zeroing them keeps the autofill cover and the
+   invalid-field outline intact. The border still darkens on focus (--field-border-focus). */
+.input:focus,
+.input[data-focused="true"],
+.textarea:focus,
+.textarea[data-focused="true"],
+.select__trigger:focus,
+.select__trigger:focus-visible,
+.select__trigger[data-focused="true"],
+.select__trigger[data-focus-visible="true"] {
+  --tw-ring-shadow: 0 0 #0000;
+  --tw-ring-offset-shadow: 0 0 #0000;
+}
+

@@ -435,20 +435,26 @@ def chunk_markdown(
 ) -> List[Dict[str, Any]]:
     """Header-aware chunks carrying page, article title and affected party."""
     lines = str(markdown or "").splitlines()
-    section_title = f"p.{page}"
+    fallback_title = f"p.{page}"
+    section_title = fallback_title
     buffer: List[str] = []
+    heads: List[str] = []  # heading lines waiting for their body; they go into the chunk text
     sections: List[Tuple[str, str]] = []
 
     def flush() -> None:
         if buffer:
-            sections.append((section_title, "\n".join(buffer).strip()))
+            body = "\n".join(buffer).strip()
+            sections.append((section_title, "\n".join(heads + [body]) if heads else body))
             buffer.clear()
+            heads.clear()
 
     for line in lines:
         header = _HEADER.match(line.strip())
         if header:
             flush()
             section_title = header.group(2).strip() or section_title
+            if header.group(2).strip():
+                heads.append(section_title)
             continue
         buffer.append(line)
     flush()
@@ -459,7 +465,8 @@ def chunk_markdown(
     carry: Optional[Tuple[str, str]] = None
     for title, text in sections:
         if carry:
-            title, text = carry[0], carry[1] + "\n\n" + text
+            # a headless lead (page-number title) takes the heading of what it merges into
+            title, text = (title if carry[0] == fallback_title else carry[0]), carry[1] + "\n\n" + text
             carry = None
         if len(text) < SECTION_MIN:
             carry = (title, text)
@@ -479,8 +486,8 @@ def chunk_markdown(
             first_line = next(
                 (line.strip() for line in text.splitlines() if line.strip()), ""
             )
-            if 0 < len(first_line) <= 60:
-                effective_title = first_line
+            if 0 < len(first_line) <= 60 and first_line[-1] not in _SENTENCE_END:
+                effective_title = first_line  # a line ending a sentence is body text, not a title
         for piece in _split_section(text):
             chunks.append(
                 {

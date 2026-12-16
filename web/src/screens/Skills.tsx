@@ -80,7 +80,7 @@ export function Skills({ lang, skills, reload }: Props) {
 
           <TextField value={d.description ?? ""} onChange={(description) => set({ description })}>
             <Label>{t(lang, "description")}</Label>
-            <Input />
+            <TextArea rows={3} />
           </TextField>
 
           <div className="grid grid-cols-1 gap-6 md:grid-cols-2">

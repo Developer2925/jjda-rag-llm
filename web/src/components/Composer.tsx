@@ -57,7 +57,7 @@ export function Composer({
 
   return (
     <div style={{ "--surface-shadow": COMPOSER_SHADOW } as CSSProperties}>
-      <Surface variant="default" className="w-full rounded-[20px] border border-[var(--border)] p-3">
+      <Surface variant="default" className="w-full rounded-[20px] border border-[var(--border)] p-3 transition-colors duration-150 focus-within:border-[var(--field-border-focus)]">
         <div className={compact ? "flex items-end gap-2" : undefined}>
           <TextField value={value} onChange={onChange} aria-label={label} className="w-full">
             <TextArea
@@ -87,7 +87,7 @@ export function Composer({
                   if (key != null) onSkill?.(String(key));
                 }}
               >
-                <Select.Trigger className="border-0 bg-transparent shadow-none">
+                <Select.Trigger className="border-0 bg-transparent shadow-none data-[focus-visible=true]:bg-default">
                   <Select.Value />
                   <Select.Indicator />
                 </Select.Trigger>
@@ -111,7 +111,7 @@ export function Composer({
                   if (key != null) onModel?.(String(key));
                 }}
               >
-                <Select.Trigger className="border-0 bg-transparent shadow-none">
+                <Select.Trigger className="border-0 bg-transparent shadow-none data-[focus-visible=true]:bg-default">
                   <Select.Value />
                   <Select.Indicator />
                 </Select.Trigger>

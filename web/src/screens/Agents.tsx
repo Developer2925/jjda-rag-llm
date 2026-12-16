@@ -1,4 +1,4 @@
-import { Button, Description, FieldError, Input, Label, ListBox, Select, Slider, TextField } from "@heroui/react";
+import { Button, Description, FieldError, Input, Label, ListBox, Select, Slider, TextArea, TextField } from "@heroui/react";
 import { ArrowDown, ArrowUp, Plus, X } from "@phosphor-icons/react";
 import { StudioPage } from "../components/StudioPage";
 import { useStudio } from "../useStudio";
@@ -89,7 +89,7 @@ export function Agents({ lang, agents, skills, reload }: Props) {
 
           <TextField value={d.description} onChange={(description) => set({ description })}>
             <Label>{t(lang, "description")}</Label>
-            <Input />
+            <TextArea rows={3} />
           </TextField>
 
           <Slider

@@ -241,6 +241,34 @@ def _o():
     assert "JJDA_ALLOW_OCR" in last["message"] and "yomitoku" in last["message"], last["message"]
 
 
+@check("p) headed section keeps its heading in the chunk text and as title when a headless lead merges in")
+def _p():
+    lead = "ことが安全の第一となる。\nまた短い一文である。"
+    md = lead + "\n## ７．インシデントレポート\n" + "重大な事故が起きた場合は記録して報告する。" * 12
+    chunks = rag.chunk_markdown(md, volume="79", issue="06", page=14, source_file="x.pdf", file_hash="h")
+    assert len(chunks) == 1, [(c["article_title"], len(c["text"])) for c in chunks]
+    c = chunks[0]
+    assert c["article_title"] == "７．インシデントレポート", c["article_title"]
+    assert "７．インシデントレポート" in c["text"] and "ことが安全の第一となる。" in c["text"], c["text"][:80]
+
+
+@check("q) consecutive headings both reach the chunk text; the last one is the title")
+def _q():
+    md = "## ５．種類\n## １）意図する失敗\n" + "意図しない失敗との違いを説明する。" * 12
+    c = rag.chunk_markdown(md, volume="79", issue="06", page=10, source_file="x.pdf", file_hash="h")
+    assert len(c) == 1 and c[0]["article_title"] == "１）意図する失敗", c
+    assert "５．種類" in c[0]["text"] and "１）意図する失敗" in c[0]["text"]
+
+
+@check("r) a body sentence is never used as the fallback title; a short real title still is")
+def _r():
+    body = "続きの本文がここに書かれている。" * 15
+    frag = rag.chunk_markdown("これは本文の続きである。\n" + body, volume="79", issue="06", page=13, source_file="x.pdf", file_hash="h")
+    assert frag[0]["article_title"] == "p.13", frag[0]["article_title"]
+    ttl = rag.chunk_markdown("日本の医療安全\n" + body, volume="79", issue="06", page=13, source_file="x.pdf", file_hash="h")
+    assert ttl[0]["article_title"] == "日本の医療安全", ttl[0]["article_title"]
+
+
 if __name__ == "__main__":
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")

@@ -131,3 +131,26 @@ Request: drag and drop must work anywhere on the Library screen, not only in the
 - Restart: at the user's request the old React server (PID 72483) and Streamlit (PID 64958) were interrupted and started again from Terminal tabs c1 and c2 (new PIDs 99833 and 99885), `HF_HUB_OFFLINE=1`, OCR guard off (no `JJDA_ALLOW_OCR`).
 - Not covered: a real upload end to end (the user's step); whether the embedded Qdrant store tolerates the React server and Streamlit holding it at the same time (both were already running together before, but neither had written yet).
 
+
+## 10. Chunk titles and headings (2026-12-16, found by checking the user's real upload)
+- Finding: on the user's live index (156 chunks, old chunking) 7 chunk titles were sentence fragments ("ことが安全の第一となる。") or bare page labels ("p.13"), and the incident-report question ranked p14 second. A headless lead merged forward took the fragment as the title and dropped the heading text.
+- Fix, tests p, q, r first (failed, then passed): heading lines are prepended to the chunk text, consecutive headings accumulate, a headless lead takes the next heading as its title, and a first line that ends in a sentence end is never a fallback title (the chunker's own `_SENTENCE_END` is untouched).
+- Result on a scratch re-chunk of the PDF (162 chunks, never written to the live DB): top-3 hit 7/7 (unchanged), top-1 4/7 to 6/7, incident-report question now p14 first at 0.829, negative query top score 0.007. The remaining top-1 miss (患者誤認 / 患歯誤認 gives p13 above p12) is relevant content, not a defect.
+- Not covered: the live index still holds the old chunking. The user deletes volume 79 in the Library and re-uploads (their step); the running server must be restarted first to load the new chunker.
+
+## 11. Focus ring removed from fields, Description fields are text areas (2026-12-16, user request)
+- `web/src/styles.css`: an unlayered rule zeroes `--tw-ring-shadow` and `--tw-ring-offset-shadow` on `.input`, `.textarea`, `.select__trigger` in every focus state. The border still darkens through HeroUI's `--field-border-focus`, so focus stays visible without a ring. The invalid outline and the autofill cover are untouched.
+- Composer: the card gets `transition-colors duration-150 focus-within:border-[var(--field-border-focus)]` (the textarea inside is borderless); both `Select.Trigger` get `data-[focus-visible=true]:bg-default`, because borderless controls would otherwise lose every keyboard cue.
+- Skills and Agents: Description is a HeroUI `TextArea rows={3}`.
+- Checked in the browser pane: computed ring layers are zero on focused Input and TextArea, the border colour shifts. Not covered: Select trigger keyboard cue by eye, dark theme by eye.
+
+## 12. Session ids are uuid4, the server only accepted [a-z0-9_] (found 2026-12-16 while adding routes)
+- Symptom (reproduced with curl against the live server): `GET /api/sessions/<uuid>/messages` answers 400 `bad_id`. `memory_db.create_session` returns `str(uuid.uuid4())` (hyphens); `_valid_id` is `[a-z0-9_]{1,40}`. Opening, renaming, deleting a saved chat and continuing it with `session_id` all failed against the real engine. Same trap as entries 6 and 9: the fake returned `sess_1`.
+- Fix, test v first (failed with 400, then passed): `_valid_session_id` accepts only a lowercase hyphenated uuid (`fullmatch`); the three session routes and the chat `session_id` field use it. Skill and agent ids keep `_valid_id`. Junk ids, uppercase uuids, a trailing char and `sess_1` are refused.
+- Not covered: the running server (PID 99833) still has the bug until restarted.
+
+## 13. Every screen has its own URL (2026-12-16, user request)
+- Hash routes, no dependency, no server change: `#/` new chat, `#/chat/<uuid>`, `#/skills`, `#/agents`, `#/library`, `#/settings`. A path router would 404 on reload because `StaticFiles` has no SPA fallback; the hash is also never sent to the server.
+- `web/src/route.ts` parses and formats routes; an unknown hash or a non-uuid chat id falls back to `#/`. `App.tsx`: the hash drives the screen (`hashchange`), a route change loads or clears the chat, and a first message pins the new session id into the URL with `replaceState` (no extra history entry). A session id that fails to load or has no messages returns to `#/` and rewrites the hash. Sidebar Chat returns to the active session.
+- Trust: the id from the URL must match the uuid shape before it reaches `/api/sessions/<id>/messages`; the server validates again (entry 12). No new network surface.
+- Checked in the browser pane: reload keeps library, skills, agents and settings; sidebar clicks set the hash; back and forward work; unknown hash and bad chat id land on `#/`. Not verified: reload on a real `#/chat/<uuid>` (blocked by entry 12 until the server is restarted); selected skill or agent ids are not in the URL.

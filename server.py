@@ -63,6 +63,14 @@ def _valid_id(value: Any) -> bool:
     return studio.is_valid_id(value)
 
 
+# memory_db.create_session returns str(uuid.uuid4()): lowercase, hyphenated.
+_SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _valid_session_id(value: Any) -> bool:
+    return isinstance(value, str) and _SESSION_ID.fullmatch(value) is not None
+
+
 def _bad(message: str, code: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=code)
 
@@ -208,7 +216,7 @@ async def sessions_collection(request: Request):
 
 async def session_item(request: Request):
     session_id = request.path_params["session_id"]
-    if not _valid_id(session_id):
+    if not _valid_session_id(session_id):
         return _bad("bad_id")
 
     if request.method == "DELETE":
@@ -237,7 +245,7 @@ async def session_item(request: Request):
 
 async def session_messages(request: Request):
     session_id = request.path_params["session_id"]
-    if not _valid_id(session_id):
+    if not _valid_session_id(session_id):
         return _bad("bad_id")
     try:
         rows = await run_in_threadpool(mdb.get_messages, session_id)
@@ -439,7 +447,7 @@ async def api_chat(request: Request):
         return _bad("bad_id")
     if data.get("agent_id") and not _valid_id(data["agent_id"]):
         return _bad("bad_id")
-    if data.get("session_id") and not _valid_id(data["session_id"]):
+    if data.get("session_id") and not _valid_session_id(data["session_id"]):
         return _bad("bad_id")
     if not HEAVY_LOCK.acquire(blocking=False):
         return _bad("busy", 409)
