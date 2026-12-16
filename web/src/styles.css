@@ -114,6 +114,22 @@ body {
   }
 }
 
+/* Trace: the steps of a run. Rows fade in once; a running title shimmers. */
+.trace-row { animation: trace-in 160ms cubic-bezier(0.23, 1, 0.32, 1) both; }
+@keyframes trace-in { from { opacity: 0; transform: translateY(4px); } }
+.trace-shimmer {
+  background: linear-gradient(90deg, var(--muted) 40%, var(--foreground) 50%, var(--muted) 60%) 100% 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: trace-shimmer 1.8s linear infinite;
+}
+@keyframes trace-shimmer { to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .trace-row { animation: none; }
+  .trace-shimmer { animation: none; background: none; color: var(--foreground); }
+}
+
 /* Assistant answer: react-markdown output, styled in one place. */
 .answer {
   font-size: 15px;

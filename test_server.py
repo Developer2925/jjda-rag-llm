@@ -1297,11 +1297,16 @@ def _():
         client.post("/api/chat", json=body, headers=ORIGIN)
         return seen[-1]
 
-    assert ask("qwen3:8b", "deep") == ("qwen3:8b", 600, {"think": True, "num_predict": 4000}), seen
-    assert ask("qwen3:8b", "fast") == ("qwen3:8b", 300, {}), seen
-    assert ask("qwen3:8b", None) == ("qwen3:8b", 300, {}), seen
-    assert ask("qwen3:8b", "max") == ("qwen3:8b", 300, {}), seen  # unknown value: fast
-    assert ask("qwen2.5:7b", "deep") == ("qwen2.5:7b", 300, {}), seen  # no thinking mode
+    def plain(row):  # the streaming callback is checked in z16-z19; here only the switches
+        model, timeout, k = row
+        return model, timeout, {n: v for n, v in k.items() if n != "on_delta"}
+
+    assert plain(ask("qwen3:8b", "deep")) == ("qwen3:8b", 600, {"think": True, "num_predict": 4000}), seen
+    assert callable(seen[-1][2].get("on_delta")), seen  # deep streams its thinking
+    assert plain(ask("qwen3:8b", "fast")) == ("qwen3:8b", 300, {}), seen
+    assert plain(ask("qwen3:8b", None)) == ("qwen3:8b", 300, {}), seen
+    assert plain(ask("qwen3:8b", "max")) == ("qwen3:8b", 300, {}), seen  # unknown value: fast
+    assert plain(ask("qwen2.5:7b", "deep")) == ("qwen2.5:7b", 300, {}), seen  # no thinking mode
 
 
 @check("z14. POST /api/skills/fetch: needs Origin; only a github.com repo URL; returns drafts; errors map to clear codes")
@@ -1343,6 +1348,118 @@ def _():
     assert r.status_code == 404 and r.json()["error"] == "not_found", (r.status_code, r.text)
     assert server.HEAVY_LOCK.acquire(blocking=False), "lock left held"
     server.HEAVY_LOCK.release()
+
+
+def _deep_chat(server, client, stub, effort="deep"):
+    server.mdb.call_ollama = stub
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b", "mode": "chat", "effort": effort}, headers=ORIGIN)
+    return sse_events(r.text)
+
+
+@check("z16. Deep effort streams the thinking as 'thinking' events, then 'answering', then the answer (thinking not in it)")
+def _():
+    server, client = fresh_client()
+
+    def stub(model, messages, temperature=0.0, timeout=300, on_delta=None, **k):
+        on_delta("thinking", "考え")
+        on_delta("thinking", "中")
+        on_delta("content", "回")
+        return "回答"
+
+    ev = _deep_chat(server, client, stub)
+    names = [n for n, _ in ev]
+    assert names.count("thinking") == 2, names
+    assert "".join(d["text"] for n, d in ev if n == "thinking") == "考え中"
+    i_think = max(i for i, n in enumerate(names) if n == "thinking")
+    i_ans = next(i for i, (n, d) in enumerate(ev) if n == "status" and d.get("stage") == "answering")
+    i_answer = names.index("answer")
+    assert i_think < i_ans < i_answer, names
+    assert dict(ev)["answer"]["text"].startswith("回答"), ev
+    assert "考え" not in dict(ev)["answer"]["text"]
+    assert names[-1] == "done"
+    server.HEAVY_LOCK.acquire(blocking=False) and server.HEAVY_LOCK.release()
+
+
+@check("z17. Fast effort: no callback is passed and no thinking event is sent")
+def _():
+    server, client = fresh_client()
+    seen = []
+
+    def stub(model, messages, temperature=0.0, timeout=300, **k):
+        seen.append(k)
+        return "回答"
+
+    ev = _deep_chat(server, client, stub, effort="fast")
+    assert "on_delta" not in seen[0], seen
+    assert not [n for n, _ in ev if n == "thinking"], ev
+
+
+@check("z18. Thinking is cut at THINK_STREAM_CAP characters; the answer still arrives")
+def _():
+    server, client = fresh_client()
+
+    def stub(model, messages, temperature=0.0, timeout=300, on_delta=None, **k):
+        for _ in range(15):
+            on_delta("thinking", "あ" * 2000)  # 30,000 in all
+        return "回答"
+
+    ev = _deep_chat(server, client, stub)
+    total = sum(len(d["text"]) for n, d in ev if n == "thinking")
+    assert total == server.THINK_STREAM_CAP, total
+    assert "answer" in dict(ev)
+
+
+@check("z19. Ollama failing after some thinking: the thinking stays, then error and the fallback answer")
+def _():
+    server, client = fresh_client()
+    server.mdb.OllamaError = type("OllamaError", (Exception,), {})
+
+    def stub(model, messages, temperature=0.0, timeout=300, on_delta=None, **k):
+        on_delta("thinking", "考え")
+        raise server.mdb.OllamaError("down")
+
+    names = [n for n, _ in _deep_chat(server, client, stub)]
+    assert names.index("thinking") < names.index("error") < names.index("answer"), names
+    assert names[-1] == "done"
+
+
+@check("z20. Stop during thinking: thinking events, then stopped and done, no answer, lock released")
+def _():
+    server, client = fresh_client()
+
+    def stub(model, messages, temperature=0.0, timeout=300, on_delta=None, **k):
+        on_delta("thinking", "考え")
+        raise server.mdb.RunCancelled()
+
+    names = [n for n, _ in _deep_chat(server, client, stub)]
+    assert "thinking" in names and "stopped" in names and "answer" not in names, names
+    assert names[-1] == "done", names
+    assert server.HEAVY_LOCK.acquire(blocking=False), "lock left held"
+    server.HEAVY_LOCK.release()
+
+
+@check("z21. A client that drops while the model is still thinking leaves no dangling queue read behind")
+def _():
+    import asyncio
+    import threading
+    server, client = fresh_client()
+    release = threading.Event()
+
+    def stub(model, messages, temperature=0.0, timeout=300, on_delta=None, **k):
+        release.wait(5)  # silent for a while: the generator is parked in its wait
+        return "回答"
+
+    async def go():
+        gen = server._stream_generation(stub, ("m", []), {}, {})
+        reader = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0.05)
+        reader.cancel()  # what the framework does when the client goes away
+        await asyncio.gather(reader, return_exceptions=True)
+        release.set()
+        await asyncio.sleep(0.05)
+        return [t for t in asyncio.all_tasks() if "Queue.get" in repr(t.get_coro()) and not t.done()]
+
+    assert asyncio.run(go()) == []
 
 
 def main():

@@ -33,6 +33,8 @@ export type Agent = {
   steps: AgentStep[];
 };
 
+import type { TraceStep } from "./lib/trace";
+
 export type Citation = {
   volume?: string | number | null;
   issue?: string | number | null;
@@ -137,6 +139,8 @@ export type Message = {
   attachments?: MsgFile[];
   /** Set on an answer that just arrived: the thread types it out once. Never stored. */
   typing?: boolean;
+  /** The steps of the run that produced this answer. Kept for this visit only, never stored. */
+  trace?: TraceStep[];
 };
 
 export type Volume = {

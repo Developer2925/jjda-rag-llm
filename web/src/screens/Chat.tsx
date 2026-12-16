@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Chip, Popover, Skeleton, Spinner, toast } from "@heroui/react";
-import { ChartBar, FilePdf, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
+import { Alert, Button, Chip, Popover, Spinner, toast } from "@heroui/react";
+import { ChartBar, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import { Composer } from "../components/Composer";
 import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
@@ -15,6 +15,8 @@ import { InsightsSheet, SessionPanel } from "../components/SessionPanel";
 import { NARROW, useMedia } from "../useMedia";
 import { AnswerActions, UserMessage } from "../components/MessageBubble";
 import { Answer } from "../components/Answer";
+import { TraceList, TraceSummary } from "../components/Trace";
+import { Sources } from "../components/Sources";
 import { useAttachments } from "../useAttachments";
 
 type Props = {
@@ -41,10 +43,6 @@ type Props = {
   panelOpen: boolean;
   onPanel: (open: boolean) => void;
 };
-
-function chipLabel(c: Citation) {
-  return `vol.${c.volume ?? "?"} · p.${c.page ?? "?"}`;
-}
 
 function useElapsed(startedAt: number | null) {
   const [now, setNow] = useState(() => Date.now());
@@ -221,6 +219,7 @@ export function Chat({
                   <Sparkle size={16} className="text-[var(--accent)]" />
                   {t(lang, "assistant")}
                 </div>
+                {m.trace?.length ? <TraceSummary steps={m.trace} lang={lang} onOpen={setActive} /> : null}
                 <Answer
                   lang={lang}
                   text={m.content}
@@ -228,23 +227,7 @@ export function Chat({
                   refs={files.items.map((a) => ({ id: a.id, name: a.name }))}
                   onOpenRef={(id, page) => void openFile(id, page)}
                 >
-                  {m.citations?.length ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[12px] text-[var(--muted)]">{t(lang, "sources")}</span>
-                      {m.citations.map((c, i) => (
-                        <Button
-                          key={i}
-                          size="sm"
-                          variant="outline"
-                          className="rounded-xl"
-                          onPress={() => setActive(c)}
-                        >
-                          <FilePdf size={16} />
-                          {chipLabel(c)}
-                        </Button>
-                      ))}
-                    </div>
-                  ) : null}
+                  <Sources citations={m.citations} lang={lang} onOpen={setActive} />
                   {m.mode_used === "general" && !m.citations?.length ? (
                     <Chip size="sm" variant="soft">
                       <Chip.Label>{t(lang, "notFromSources")}</Chip.Label>
@@ -262,23 +245,14 @@ export function Chat({
                 <Sparkle size={16} className="text-[var(--accent)]" />
                 {t(lang, "assistant")}
               </div>
-              {chat.stage === "compacting" ? null : (
-                <div className="flex flex-col gap-3">
-                  <Skeleton className="h-3 w-full rounded-lg" />
-                  <Skeleton className="h-3 w-[92%] rounded-lg" />
-                  <Skeleton className="h-3 w-[60%] rounded-lg" />
-                  <Skeleton className="h-3 w-[85%] rounded-lg" />
-                </div>
+              {chat.stage === "compacting" ? (
+                <p className="text-[12px] text-[var(--muted)]">
+                  {fmt(t(lang, "compacting"), { model: chat.model, s: elapsed })}
+                </p>
+              ) : (
+                <TraceList steps={chat.trace} lang={lang} onOpen={setActive} />
               )}
-              <p className="text-[12px] text-[var(--muted)]">
-                {chat.stopping
-                  ? t(lang, "stopping")
-                  : chat.stage === "compacting"
-                  ? fmt(t(lang, "compacting"), { model: chat.model, s: elapsed })
-                  : chat.stage === "retrieving"
-                  ? `${t(lang, "retrieving")} ${elapsed}s`
-                  : fmt(t(lang, "generating"), { model: chat.model, s: elapsed })}
-              </p>
+              {chat.stopping ? <p className="text-[12px] text-[var(--muted)]">{t(lang, "stopping")}</p> : null}
             </section>
           ) : null}
 

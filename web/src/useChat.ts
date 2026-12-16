@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { applyEvent, finishSteps, type TraceStep } from "./lib/trace";
 import {
   ApiError,
   chat,
@@ -48,6 +49,8 @@ export type ChatState = {
   messages: Message[];
   busy: boolean;
   stage: string | null;
+  /** Steps of the run in progress; moves onto the answer when it arrives. */
+  trace: TraceStep[];
   startedAt: number | null;
   error: ChatError | null;
   skillId: string | null;
@@ -67,6 +70,7 @@ const EMPTY: ChatState = {
   messages: [],
   busy: false,
   stage: null,
+  trace: [],
   startedAt: null,
   error: null,
   skillId: null,
@@ -191,7 +195,7 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
   const settle = useCallback(
     (outcome: "ok" | "stopped" | "error", canAuto = true) => {
       busyRef.current = false;
-      patch({ busy: false, stage: null, startedAt: null, stopping: false });
+      patch({ busy: false, stage: null, trace: [], startedAt: null, stopping: false });
       onSessionsChanged();
       void syncFiles();
       // A failed run pauses the queue so one error does not fire the rest blindly.
@@ -248,6 +252,7 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
           messages: [...kept, { role: "user", content: text, attachments: sent ?? [], created_at: new Date().toISOString() }],
           busy: true,
           stage: "retrieving",
+          trace: applyEvent([], "start", {}, Date.now(), model),
           startedAt: Date.now(),
           error: null,
           stopping: false,
@@ -269,12 +274,21 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
             run_id: runId,
           },
           ({ event, data }) => {
-            if (event === "status") patch({ stage: String(data.stage ?? "") });
-            else if (event === "citations")
-              citations = (data.citations as Citation[]) ?? [];
-            else if (event === "answer")
+            if (event === "status")
               setState((prev) => ({
                 ...prev,
+                stage: String(data.stage ?? ""),
+                trace: applyEvent(prev.trace, event, data, Date.now(), model),
+              }));
+            else if (event === "thinking")
+              setState((prev) => ({ ...prev, trace: applyEvent(prev.trace, event, data, Date.now(), model) }));
+            else if (event === "citations") {
+              citations = (data.citations as Citation[]) ?? [];
+              setState((prev) => ({ ...prev, trace: applyEvent(prev.trace, event, data, Date.now(), model) }));
+            } else if (event === "answer")
+              setState((prev) => ({
+                ...prev,
+                trace: [],
                 messages: [
                   ...prev.messages,
                   {
@@ -284,14 +298,17 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
                     mode_used: data.general === true && !skillId ? "general" : undefined,
                     created_at: new Date().toISOString(),
                     typing: true,
+                    trace: prev.trace.length ? finishSteps(prev.trace, "done", Date.now()) : undefined,
                   },
                 ],
               }));
             else if (event === "error") {
               outcome = "error";
-              patch({
+              setState((prev) => ({
+                ...prev,
+                trace: finishSteps(prev.trace, "error", Date.now()),
                 error: data.code === "model_unavailable" ? "offline" : "fail",
-              });
+              }));
             } else if (event === "stopped") {
               outcome = "stopped";
               patch({ stopped: true });

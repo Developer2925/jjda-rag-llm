@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 import logging
+import asyncio
 import os
 import re
 import secrets
@@ -118,6 +119,61 @@ def _json_text(value: Any) -> str:
 
 def _sse(event: str, data: Dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {_json_text(data)}\n\n".encode("utf-8")
+
+
+THINK_STREAM_CAP = 20_000  # characters of the model's thinking sent to the screen per answer
+
+
+async def _stream_generation(fn, args, kwargs, holder: Dict[str, Any]) -> AsyncIterator[bytes]:
+    """Run a blocking model call on the threadpool and relay its thinking as SSE while it runs.
+
+    Yields `thinking` events (cut at THINK_STREAM_CAP) and one `status: answering` when the answer
+    text starts. The call's return value lands in holder["answer"]; its exception is re-raised here
+    after the queue is drained, so the caller's except clauses handle it as before.
+    """
+    loop = asyncio.get_running_loop()
+    queue: "asyncio.Queue[tuple[str, str]]" = asyncio.Queue()
+
+    def on_delta(kind: str, text: str) -> None:  # called from the worker thread
+        loop.call_soon_threadsafe(queue.put_nowait, (kind, text))
+
+    task = asyncio.ensure_future(run_in_threadpool(fn, *args, on_delta=on_delta, **kwargs))
+    sent = 0
+    answering = False
+
+    def relay(kind: str, text: str) -> Optional[bytes]:
+        nonlocal sent, answering
+        if kind == "thinking":
+            room = THINK_STREAM_CAP - sent
+            if room <= 0 or not text:
+                return None
+            piece = text[:room]
+            sent += len(piece)
+            return _sse("thinking", {"text": piece})
+        if kind == "content" and not answering:
+            answering = True
+            return _sse("status", {"stage": "answering"})
+        return None
+
+    getter: Optional["asyncio.Future[tuple[str, str]]"] = None
+    try:
+        while True:
+            getter = asyncio.ensure_future(queue.get())
+            await asyncio.wait({task, getter}, return_when=asyncio.FIRST_COMPLETED)
+            if getter.done():
+                out = relay(*getter.result())
+                if out:
+                    yield out
+                continue
+            break
+    finally:  # also when the client drops while this is parked in the wait
+        if getter is not None and not getter.done():
+            getter.cancel()
+    while not queue.empty():
+        out = relay(*queue.get_nowait())
+        if out:
+            yield out
+    holder["answer"] = task.result()
 
 
 async def _async_events(iterator) -> AsyncIterator[Dict[str, Any]]:
@@ -889,10 +945,18 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
                 kind=kind,
             )
             deep_args = {"think": True, "num_predict": mdb.THINK_NUM_PREDICT} if deep else {}
-            answer = await run_in_threadpool(
-                mdb.call_ollama, model, prompt, temperature=0.0,
-                timeout=mdb.THINK_TIMEOUT if deep else 300, **deep_args,
-            )
+            if deep:  # the model's thinking streams to the screen while it works
+                holder: Dict[str, Any] = {}
+                async for piece in _stream_generation(
+                    mdb.call_ollama, (model, prompt),
+                    dict(temperature=0.0, timeout=mdb.THINK_TIMEOUT, **deep_args), holder,
+                ):
+                    yield piece
+                answer = holder["answer"]
+            else:
+                answer = await run_in_threadpool(
+                    mdb.call_ollama, model, prompt, temperature=0.0, timeout=300,
+                )
             if chat_kind and not hits and not attach_chunks:
                 notice = ""  # nothing was retrieved, so there is nothing to check the answer against
             else:

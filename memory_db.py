@@ -20,6 +20,7 @@ import socket
 import sqlite3
 import subprocess
 import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -27,7 +28,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -988,6 +989,76 @@ def _post_ollama(payload: Dict[str, Any], timeout: int, token: Optional[CancelTo
         conn.close()
 
 
+STREAM_MAX_LINE = 1_000_000  # one NDJSON line from Ollama is a few hundred bytes; this is a ceiling, not a target
+
+
+def _consume_stream(
+    payload: Dict[str, Any],
+    timeout: int,
+    token: Optional[CancelToken],
+    on_delta: Callable[[str, str], None],
+) -> Dict[str, Any]:
+    """Run a streaming /api/chat call; hand each piece to on_delta("thinking"|"content", text).
+
+    Returns a body shaped like the non-streaming reply (full content, usage of the last chunk).
+    `timeout` is a total deadline for the whole stream, and also the longest wait for one read.
+    Own connection, so cancel() can close the socket while a read is blocked.
+    """
+    payload = {**payload, "stream": True}
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    parts = urllib.parse.urlsplit(OLLAMA_URL)
+    deadline = time.monotonic() + timeout
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    content: List[str] = []
+    final: Optional[Dict[str, Any]] = None
+    try:
+        conn.connect()
+        if token is not None:
+            token.attach(conn.sock)
+        conn.request("POST", parts.path or "/", body=data, headers=headers)
+        response = conn.getresponse()
+        if response.status >= 400:
+            raise urllib.error.HTTPError(OLLAMA_URL, response.status, response.reason, response.msg, None)
+        while True:
+            raw = response.readline(STREAM_MAX_LINE + 1)
+            if not raw:
+                break
+            if len(raw) > STREAM_MAX_LINE:
+                raise OllamaError("Ollamaの応答の1行が大きすぎます。")
+            if time.monotonic() > deadline:
+                raise OllamaError("Ollamaの応答が時間内に終わりませんでした。")
+            if not raw.strip():
+                continue
+            chunk = json.loads(raw.decode("utf-8"))
+            if not isinstance(chunk, dict):
+                raise OllamaError("Ollamaの応答を解釈できませんでした。再度お試しください。")
+            if chunk.get("error"):
+                raise OllamaError(f"Ollamaエラー: {chunk['error']}")
+            message = chunk.get("message") or {}
+            for kind, key in (("thinking", "thinking"), ("content", "content")):
+                piece = message.get(key)
+                if isinstance(piece, str) and piece:
+                    if kind == "content":
+                        content.append(piece)
+                    try:
+                        on_delta(kind, piece)
+                    except Exception:  # noqa: BLE001 - a gone client must not break the answer
+                        pass
+            if chunk.get("done"):
+                final = chunk
+                break
+    finally:
+        if token is not None:
+            token.detach()
+        conn.close()
+    if token is not None and token.cancelled:  # cancel() closed the socket: the read ended early
+        raise RunCancelled()
+    if final is None:
+        raise OllamaError("Ollamaの応答が途中で切れました。再度お試しください。")
+    return {**final, "message": {"role": "assistant", "content": "".join(content)}}
+
+
 def call_ollama(
     model: str,
     messages: Iterable[Dict[str, Any]],
@@ -995,14 +1066,22 @@ def call_ollama(
     num_predict: int = NUM_PREDICT,
     timeout: int = 300,
     think: bool = False,
+    on_delta: Optional[Callable[[str, str], None]] = None,
 ) -> str:
-    """One blocking /api/chat call. Returns plain text without think blocks."""
+    """One blocking /api/chat call. Returns plain text without think blocks.
+
+    With on_delta the reply is streamed and each piece of the model's thinking and answer is
+    passed to it as it arrives (from this worker thread); the return value is still the answer.
+    """
     payload = build_chat_payload(model, messages, temperature, num_predict, think)
     token = _CANCEL.get()
     if token is not None and token.cancelled:
         raise RunCancelled()
     try:
-        body = json.loads(_post_ollama(payload, timeout, token).decode("utf-8"))
+        if on_delta is None:
+            body = json.loads(_post_ollama(payload, timeout, token).decode("utf-8"))
+        else:
+            body = _consume_stream(payload, timeout, token, on_delta)
     except urllib.error.HTTPError as exc:
         if token is not None and token.cancelled:
             raise RunCancelled() from exc
