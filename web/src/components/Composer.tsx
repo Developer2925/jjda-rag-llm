@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Button,
   ListBox,
@@ -63,8 +63,29 @@ export function Composer({
   const canSend = value.trim().length > 0 && (!busy || queueing);
   const sendLabel = queueing ? t(lang, "queue") : t(lang, "send");
 
+  // Docked variant: the buttons sit beside a one-line field. While you type or the field has
+  // focus they glide down into a footer row under it, and glide back when you leave.
+  const buttonsRef = useRef<HTMLDivElement>(null);
+  const [focused, setFocused] = useState(false);
+  const [buttonsW, setButtonsW] = useState(0);
+  const footer = Boolean(compact) && (focused || value.length > 0 || Boolean(busy));
+  useEffect(() => {
+    const el = buttonsRef.current;
+    if (!el || !compact) return;
+    const ro = new ResizeObserver(() => setButtonsW(el.offsetWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
+
   const sendButton = (
-    <div className="flex shrink-0 items-center gap-1">
+    <div
+      ref={buttonsRef}
+      className={
+        compact
+          ? "absolute right-3 bottom-3 flex items-center gap-1"
+          : "flex shrink-0 items-center gap-1"
+      }
+    >
       {leading}
       {busy && onStop ? (
         <Tooltip delay={300}>
@@ -124,9 +145,21 @@ export function Composer({
     <div>
       <Surface
         variant="default"
-        className="field-card w-full rounded-[20px] border-0 p-3"
+        className="field-card relative w-full rounded-[20px] border-0 p-3"
+        onFocus={(event) => {
+          if (event.target instanceof HTMLTextAreaElement) setFocused(true);
+        }}
+        onBlur={(event) => {
+          const next = event.relatedTarget as Element | null;
+          // Moving to a button here, or into the ring's popover, is still "inside".
+          if (next && (event.currentTarget.contains(next) || next.closest('[role="dialog"]'))) return;
+          setFocused(false);
+        }}
       >
-        <div className={compact ? "flex items-end gap-2" : undefined}>
+        <div
+          className={compact ? "transition-[padding] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]" : undefined}
+          style={compact ? { paddingRight: footer ? 0 : buttonsW + 8 } : undefined}
+        >
           <TextField
             value={value}
             onChange={onChange}
@@ -139,15 +172,28 @@ export function Composer({
               placeholder={label}
               rows={compact ? 1 : 3}
               onKeyDown={(event) => {
-                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                if (event.nativeEvent.isComposing) return; // Japanese input: Enter confirms the text
+                // Enter sends, Shift+Enter inserts a new line.
+                if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   if (canSend) onSend();
                 }
               }}
             />
           </TextField>
-          {compact ? sendButton : null}
         </div>
+        {compact ? (
+          <div
+            aria-hidden
+            className="grid transition-[grid-template-rows] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]"
+            style={{ gridTemplateRows: footer ? "1fr" : "0fr" }}
+          >
+            <div className="overflow-hidden">
+              <div className="h-10" />
+            </div>
+          </div>
+        ) : null}
+        {compact ? sendButton : null}
 
         {compact ? null : (
           <div className="mt-1 flex items-center justify-between gap-2">

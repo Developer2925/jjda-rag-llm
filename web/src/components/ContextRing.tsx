@@ -28,23 +28,23 @@ export function ContextRing({ lang, context, busy, compacting, autoK, onAutoK, o
   return (
     <Popover>
       <Button
-        isIconOnly
         variant="ghost"
-        className="rounded-[10px]"
+        className="h-9 shrink-0 gap-1.5 rounded-[10px] px-2 text-[12px] tabular-nums text-[var(--muted)]"
         aria-label={`${t(lang, "ctxWindow")}: ${used === null ? t(lang, "notRecorded") : `${pct}%`}`}
       >
         <ProgressCircle
           aria-label={t(lang, "ctxWindow")}
-          size="sm"
+          size="md"
           color={color}
           value={pct}
           isIndeterminate={compacting}
         >
           <ProgressCircle.Track>
-            <ProgressCircle.TrackCircle />
+            <ProgressCircle.TrackCircle className="stroke-[color-mix(in_oklab,var(--foreground)_18%,transparent)]" />
             <ProgressCircle.FillCircle />
           </ProgressCircle.Track>
         </ProgressCircle>
+        {used === null ? null : <span>{pct}%</span>}
       </Button>
       <Popover.Content placement="top end" className="w-[300px]">
         <Popover.Dialog className="flex flex-col gap-4 p-4">

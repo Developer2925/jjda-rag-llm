@@ -91,7 +91,7 @@ export function UserMessage({ lang, text, isLast, busy, onResend }: UserProps) {
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing) return; // Japanese input: Enter confirms the text
                 if (event.key === "Escape") setEditing(false);
-                else if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                else if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   submit();
                 }
