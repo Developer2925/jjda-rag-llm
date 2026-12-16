@@ -48,7 +48,7 @@
 | `web/checks/` | 色付け部分の確認スクリプト |
 | `test_*.py` | Python のテスト |
 | `DECISION-LOG.md` | 設計判断・監査の記録（変更のたびに追記） |
-| `app.py`, `legacy/` | 旧 Streamlit 版とその控え（使いません） |
+| `app.py` | 旧 Streamlit 版（使いません。控えの `legacy/` は削除済み） |
 
 データの置き場所（すべて `BASE_DIR` 固定）:
 
