@@ -173,9 +173,9 @@ export function Library({ lang, onChanged }: Props) {
         if (!busy && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
       }}
     >
-    <Scroll as="main" wrapperClassName="flex-1 bg-[var(--background)]" className="px-6 py-12">
+    <Scroll as="main" wrapperClassName="flex-1 bg-[var(--background)]" className="px-5 py-6 sm:px-6 sm:py-12">
       <div className="mx-auto w-full max-w-[800px]">
-        <h1 className="font-serif text-[36px] font-medium leading-[1.1] tracking-[-0.01em]">
+        <h1 className="font-serif text-[34px] sm:text-[36px] font-medium leading-[1.1] tracking-[-0.01em]">
           {t(lang, "libraryTitle")}
         </h1>
         <p className="mt-2 text-[15px] text-[var(--muted)]">{t(lang, "librarySub")}</p>
@@ -195,9 +195,10 @@ export function Library({ lang, onChanged }: Props) {
             >
               <UploadSimple size={20} />
             </Surface>
-            <p className="text-[15px] font-semibold">{t(lang, "dropTitle")}</p>
+            <p className="text-[15px] font-semibold sm:hidden">{t(lang, "dropTitleTouch")}</p>
+            <p className="hidden text-[15px] font-semibold sm:block">{t(lang, "dropTitle")}</p>
             <p className="text-[13px] text-[var(--muted)]">{t(lang, "dropHelp")}</p>
-            <Button variant="primary" isDisabled={job !== null} onPress={() => picker.current?.click()}>
+            <Button variant="primary" className="h-12 w-full sm:h-10 sm:w-auto" isDisabled={job !== null} onPress={() => picker.current?.click()}>
               {t(lang, "chooseFiles")}
             </Button>
             <input
@@ -239,21 +240,24 @@ export function Library({ lang, onChanged }: Props) {
                 {fmt(t(lang, "stepOf"), { n: job.step })}
               </span>
             </div>
-            <div className="mt-4 flex items-center gap-2">
+            <div className="mt-4 flex items-start justify-between sm:items-center sm:justify-start sm:gap-2">
               {STEPS.map((key, i) => {
                 const n = i + 1;
                 const state = n < job.step ? "done" : n === job.step ? "active" : "todo";
                 return (
-                  <div key={key} className="flex flex-1 items-center gap-2 last:flex-none">
+                  <div key={key} className="flex w-14 flex-col items-center gap-1.5 sm:w-auto sm:flex-1 sm:flex-row sm:gap-2 sm:last:flex-none">
                     <Chip
                       size="sm"
                       color={state === "done" ? "success" : state === "active" ? "accent" : "default"}
                       variant={state === "active" ? "primary" : "soft"}
                     >
                       {state === "done" ? <Check size={12} weight="bold" /> : <Chip.Label>{n}</Chip.Label>}
-                      <Chip.Label>{t(lang, key)}</Chip.Label>
+                      <Chip.Label className="hidden sm:inline">{t(lang, key)}</Chip.Label>
                     </Chip>
-                    {n < STEPS.length ? <Separator className="flex-1" /> : null}
+                    <span className={`text-[12px] sm:hidden ${state === "active" ? "font-semibold" : "text-[var(--muted)]"}`}>
+                      {t(lang, key)}
+                    </span>
+                    {n < STEPS.length ? <Separator className="hidden flex-1 sm:block" /> : null}
                   </div>
                 );
               })}
@@ -271,14 +275,55 @@ export function Library({ lang, onChanged }: Props) {
           </Surface>
         ) : null}
 
-        <div className="mt-10 flex items-baseline justify-between">
+        <div className="mt-8 flex items-baseline justify-between sm:mt-10">
           <h2 className="text-[17px] font-semibold">{t(lang, "indexedVolumes")}</h2>
           <span className="text-[13px] text-[var(--muted)]">
             {fmt(t(lang, "volumesCount"), { v: groups.length, c: totalChunks.toLocaleString() })}
           </span>
         </div>
 
-        <Table className="mt-3">
+        <ul aria-label={t(lang, "indexedVolumes")} className="mt-3 flex flex-col gap-2.5 sm:hidden">
+          {groups.length === 0 ? (
+            <li className="py-8 text-center text-[13px] text-[var(--muted)]">{t(lang, "emptyLibrary")}</li>
+          ) : (
+            groups.map((g) => (
+              <li key={g.volume}>
+                <Surface variant="default" className="rounded-2xl border border-[var(--border)] px-4 py-3.5">
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[16px] font-semibold">vol.{g.volume}</p>
+                      <p className="text-[13px] text-[var(--muted)]">
+                        {t(lang, "colIssue")} {g.issues.join(", ")}
+                      </p>
+                    </div>
+                    <Button
+                      isIconOnly
+                      variant="ghost"
+                      className="size-11 text-[var(--muted)]"
+                      aria-label={`${t(lang, "deleteVolume")} ${g.volume}`}
+                      onPress={() => setPendingDelete(g.volume)}
+                    >
+                      <Trash size={20} />
+                    </Button>
+                  </div>
+                  <Separator className="my-3" />
+                  <dl className="flex gap-6">
+                    <div>
+                      <dt className="text-[12px] text-[var(--muted)]">{t(lang, "colFiles")}</dt>
+                      <dd className="text-[15px] font-medium">{g.files}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[12px] text-[var(--muted)]">{t(lang, "colChunks")}</dt>
+                      <dd className="text-[15px] font-medium">{g.chunks.toLocaleString()}</dd>
+                    </div>
+                  </dl>
+                </Surface>
+              </li>
+            ))
+          )}
+        </ul>
+
+        <Table className="mt-3 hidden sm:block">
           <Table.ScrollContainer>
             <Table.Content aria-label={t(lang, "indexedVolumes")} className="min-w-[560px]">
               <Table.Header>

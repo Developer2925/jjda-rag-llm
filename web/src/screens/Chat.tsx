@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Chip, Popover, Skeleton, Spinner, toast } from "@heroui/react";
-import { FilePdf, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
+import { ChartBar, FilePdf, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import { Composer } from "../components/Composer";
 import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
@@ -10,7 +10,8 @@ import { getSessionDetails, putSessionInstructions, type Citation, type Rules } 
 import { InstructionsEditor } from "../components/InstructionsEditor";
 import type { ChatState } from "../useChat";
 import { Scroll } from "../components/Scroll";
-import { SessionPanel } from "../components/SessionPanel";
+import { InsightsSheet, SessionPanel } from "../components/SessionPanel";
+import { NARROW, useMedia } from "../useMedia";
 import { AnswerActions, UserMessage } from "../components/MessageBubble";
 import { Answer } from "../components/Answer";
 import { useAttachments } from "../useAttachments";
@@ -69,6 +70,8 @@ export function Chat({
 }: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const narrow = useMedia(NARROW);
   const endRef = useRef<HTMLDivElement>(null);
   const elapsed = useElapsed(chat.startedAt);
   const files = useAttachments(chat.sessionId);
@@ -99,11 +102,11 @@ export function Chat({
   return (
     <div className="flex h-full min-w-0 flex-1">
     <main className="flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
-      <header className="flex items-center justify-between gap-4 px-6 py-4">
+      <header className="flex items-center justify-between gap-2 px-4 py-3 sm:gap-4 sm:px-6 sm:py-4">
         <h1 className="truncate text-[17px] font-semibold">{title}</h1>
         <div className="flex items-center gap-2">
           {skillName ? (
-            <Chip variant="secondary">
+            <Chip variant="secondary" className="hidden sm:inline-flex">
               <Sparkle size={14} />
               <Chip.Label>{skillName}</Chip.Label>
             </Chip>
@@ -125,6 +128,17 @@ export function Chat({
                 </Popover.Dialog>
               </Popover.Content>
             </Popover>
+          ) : null}
+          {chat.sessionId ? (
+            <Button
+              isIconOnly
+              variant="ghost"
+              className="size-11 lg:hidden"
+              aria-label={t(lang, "insights")}
+              onPress={() => setSheetOpen(true)}
+            >
+              <ChartBar size={22} />
+            </Button>
           ) : null}
           {!panelOpen && chat.sessionId ? (
             <Button
@@ -309,7 +323,16 @@ export function Chat({
         onOpenLibrary={onOpenLibrary}
       />
     </main>
-    {panelOpen && chat.sessionId ? (
+    {narrow && chat.sessionId ? (
+      <InsightsSheet
+        lang={lang}
+        sessionId={chat.sessionId}
+        version={`${chat.messages.length}:${chat.busy ? 1 : 0}`}
+        isOpen={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+      />
+    ) : null}
+    {!narrow && panelOpen && chat.sessionId ? (
       <SessionPanel
         lang={lang}
         sessionId={chat.sessionId}

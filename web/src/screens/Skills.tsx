@@ -1,6 +1,7 @@
 import { Description, FieldError, Input, Label, ListBox, Select, Slider, TextArea, TextField } from "@heroui/react";
 import { StudioPage } from "../components/StudioPage";
 import { useStudio } from "../useStudio";
+import { NARROW, useMedia } from "../useMedia";
 import { t, type Lang } from "../i18n";
 import type { Skill } from "../api";
 
@@ -25,7 +26,8 @@ const blank = (): Skill => ({
 });
 
 export function Skills({ lang, skills, reload }: Props) {
-  const s = useStudio<Skill>("skills", "skill_id", skills, blank, reload, t(lang, "saved"));
+  const narrow = useMedia(NARROW);
+  const s = useStudio<Skill>("skills", "skill_id", skills, blank, reload, t(lang, "saved"), !narrow);
   const d = s.draft;
   const set = (patch: Partial<Skill>) => d && s.setDraft({ ...d, ...patch });
 
@@ -50,6 +52,7 @@ export function Skills({ lang, skills, reload }: Props) {
       error={s.error}
       saving={s.saving}
       onSelect={s.select}
+      onBack={s.deselect}
       onNew={s.startNew}
       onSave={() => {
         if (!idError && d?.name.trim()) void s.save();

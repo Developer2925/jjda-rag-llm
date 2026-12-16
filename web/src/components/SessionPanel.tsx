@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Button, Chip, Dropdown, Label, Meter, Tabs, toast } from "@heroui/react";
+import { Button, Chip, Drawer, Dropdown, Label, Meter, Tabs, toast } from "@heroui/react";
 import { DownloadSimple, X } from "@phosphor-icons/react";
 import {
   exportUrl,
@@ -374,7 +374,27 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
 
       <section>
         <SectionTitle title={t(lang, "chModels")} />
-        <div className="overflow-hidden rounded-xl border border-[var(--separator)] text-[12px]">
+        <ul className="flex flex-col gap-2.5 lg:hidden">
+          {s.by_model.map((m) => (
+            <li key={m.model ?? "?"} className="rounded-xl border border-[var(--separator)] bg-[var(--surface)] px-3.5 py-3">
+              <p className="truncate text-[15px] font-semibold">{m.model ?? "–"}</p>
+              <dl className="mt-2.5 grid grid-cols-4 gap-2">
+                {[
+                  [t(lang, "colTurns"), String(m.turns)],
+                  [t(lang, "colAvg"), `${secs(m.avg_total_ms)} ${t(lang, "unitS")}`],
+                  [t(lang, "colSpeed"), m.avg_gen_tps === null ? "–" : `${m.avg_gen_tps} t/s`],
+                  [t(lang, "colFlagged"), String(m.ungrounded_turns)],
+                ].map(([label, value]) => (
+                  <div key={label}>
+                    <dt className="text-[12px] text-[var(--muted)]">{label}</dt>
+                    <dd className="text-[14px] font-medium">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </li>
+          ))}
+        </ul>
+        <div className="hidden overflow-hidden rounded-xl border border-[var(--separator)] text-[12px] lg:block">
           <div className="grid grid-cols-[1.6fr_0.6fr_0.9fr_1fr_0.9fr] gap-1 bg-[var(--surface-secondary)] px-3 py-2 text-[11px] text-[var(--muted)]">
             <span>{t(lang, "colModel")}</span>
             <span className="text-right">{t(lang, "colTurns")}</span>
@@ -433,7 +453,7 @@ function SourcesTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
   );
 }
 
-export function SessionPanel({ lang, sessionId, version, onClose }: Props) {
+function PanelBody({ lang, sessionId, version, onClose, sheet }: Props & { sheet?: boolean }) {
   const [tab, setTab] = useState<Tab>("context");
   const [details, setDetails] = useState<SessionDetails | null>(null);
   const [failed, setFailed] = useState(false);
@@ -469,38 +489,8 @@ export function SessionPanel({ lang, sessionId, version, onClose }: Props) {
     }
   };
 
-  return (
-    <aside
-      aria-label={t(lang, "panelOpen")}
-      className="hidden h-full w-[400px] shrink-0 flex-col border-l border-[var(--separator)] bg-[var(--background)] lg:flex"
-    >
-      <Tabs
-        selectedKey={tab}
-        onSelectionChange={(key) => setTab(String(key) as Tab)}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        <div className="flex items-center gap-2 px-4 py-3">
-          <Tabs.ListContainer>
-            <Tabs.List aria-label={t(lang, "panelOpen")}>
-              <Tabs.Tab id="context">
-                {t(lang, "tabContext")}
-                <Tabs.Indicator />
-              </Tabs.Tab>
-              <Tabs.Tab id="performance">
-                {t(lang, "tabPerformance")}
-                <Tabs.Indicator />
-              </Tabs.Tab>
-              <Tabs.Tab id="sources">
-                {t(lang, "tabSources")}
-                {details?.sources.length ? (
-                  <span className="ml-1.5 text-[11px] text-[var(--muted)]">{details.sources.length}</span>
-                ) : null}
-                <Tabs.Indicator />
-              </Tabs.Tab>
-            </Tabs.List>
-          </Tabs.ListContainer>
-          <div className="flex-1" />
-          <Dropdown>
+  const exportMenu = (
+    <Dropdown>
             <Button isIconOnly size="sm" variant="ghost" aria-label={t(lang, "exportTitle")}>
               <DownloadSimple size={18} />
             </Button>
@@ -521,9 +511,50 @@ export function SessionPanel({ lang, sessionId, version, onClose }: Props) {
               </p>
             </Dropdown.Popover>
           </Dropdown>
-          <Button isIconOnly size="sm" variant="ghost" aria-label={t(lang, "panelClose")} onPress={onClose}>
+  );
+  const closeBtn = (
+    <Button isIconOnly size="sm" variant="ghost" aria-label={t(lang, "panelClose")} onPress={onClose}>
             <X size={18} />
           </Button>
+  );
+
+  return (
+    <>
+      <Tabs
+        selectedKey={tab}
+        onSelectionChange={(key) => setTab(String(key) as Tab)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {sheet ? (
+          <div className="flex items-center gap-1 px-5 pt-1">
+            <h2 className="flex-1 font-serif text-[26px] font-medium leading-[1.15]">{t(lang, "insights")}</h2>
+            {exportMenu}
+            {closeBtn}
+          </div>
+        ) : null}
+        <div className={sheet ? "px-5 py-2" : "flex items-center gap-2 px-4 py-3"}>
+          <Tabs.ListContainer className={sheet ? "w-full" : undefined}>
+            <Tabs.List aria-label={t(lang, "panelOpen")} className={sheet ? "w-full" : undefined}>
+              <Tabs.Tab id="context" className={sheet ? "flex-1" : undefined}>
+                {t(lang, "tabContext")}
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab id="performance" className={sheet ? "flex-1" : undefined}>
+                {t(lang, "tabPerformance")}
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab id="sources" className={sheet ? "flex-1" : undefined}>
+                {t(lang, "tabSources")}
+                {details?.sources.length ? (
+                  <span className="ml-1.5 text-[11px] text-[var(--muted)]">{details.sources.length}</span>
+                ) : null}
+                <Tabs.Indicator />
+              </Tabs.Tab>
+            </Tabs.List>
+          </Tabs.ListContainer>
+          {!sheet ? <div className="flex-1" /> : null}
+          {!sheet ? exportMenu : null}
+          {!sheet ? closeBtn : null}
         </div>
 
         <Scroll wrapperClassName="min-h-0 flex-1" className="px-5 pb-8 pt-3">
@@ -544,6 +575,31 @@ export function SessionPanel({ lang, sessionId, version, onClose }: Props) {
           ) : null}
         </Scroll>
       </Tabs>
+    </>
+  );
+}
+
+/** Desktop: fixed 400 px column beside the chat. Hidden under lg; phones get InsightsSheet. */
+export function SessionPanel(p: Props) {
+  return (
+    <aside
+      aria-label={t(p.lang, "panelOpen")}
+      className="hidden h-full w-[400px] shrink-0 flex-col border-l border-[var(--separator)] bg-[var(--background)] lg:flex"
+    >
+      <PanelBody {...p} />
     </aside>
+  );
+}
+
+/** Phone and small tablet: the same three tabs in a bottom Drawer. Mounted only while open. */
+export function InsightsSheet({ isOpen, ...p }: Props & { isOpen: boolean }) {
+  return (
+    <Drawer.Backdrop isOpen={isOpen} onOpenChange={(open) => !open && p.onClose()}>
+      <Drawer.Content placement="bottom">
+        <Drawer.Dialog aria-label={t(p.lang, "insights")} className="flex h-[92dvh] flex-col rounded-t-3xl p-0">
+          {isOpen ? <PanelBody {...p} sheet /> : null}
+        </Drawer.Dialog>
+      </Drawer.Content>
+    </Drawer.Backdrop>
   );
 }

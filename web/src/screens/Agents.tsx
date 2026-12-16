@@ -2,7 +2,8 @@ import { Button, Description, FieldError, Input, Label, ListBox, Select, Slider,
 import { ArrowDown, ArrowUp, Plus, X } from "@phosphor-icons/react";
 import { StudioPage } from "../components/StudioPage";
 import { useStudio } from "../useStudio";
-import { t, type Lang, type StringKey } from "../i18n";
+import { NARROW, useMedia } from "../useMedia";
+import { fmt, t, type Lang, type StringKey } from "../i18n";
 import type { Agent, AgentStep, Skill } from "../api";
 
 const ID_RE = /^[a-z0-9_]{1,40}$/;
@@ -24,7 +25,8 @@ const blank = (): Agent => ({
 });
 
 export function Agents({ lang, agents, skills, reload }: Props) {
-  const s = useStudio<Agent>("agents", "agent_id", agents, blank, reload, t(lang, "saved"));
+  const narrow = useMedia(NARROW);
+  const s = useStudio<Agent>("agents", "agent_id", agents, blank, reload, t(lang, "saved"), !narrow);
   const d = s.draft;
   const set = (patch: Partial<Agent>) => d && s.setDraft({ ...d, ...patch });
   const setStep = (index: number, step: AgentStep) =>
@@ -59,6 +61,7 @@ export function Agents({ lang, agents, skills, reload }: Props) {
       error={s.error}
       saving={s.saving}
       onSelect={s.select}
+      onBack={s.deselect}
       onNew={s.startNew}
       onSave={() => {
         if (!idError && d?.name.trim()) void s.save();
@@ -116,10 +119,37 @@ export function Agents({ lang, agents, skills, reload }: Props) {
             </div>
 
             {d.steps.map((step, index) => (
-              <div key={index} className="flex flex-wrap items-end gap-2">
-                <span className="w-5 pb-2 text-[13px] text-[var(--muted)]">{index + 1}</span>
+              <div
+                key={index}
+                className="flex flex-col gap-3 rounded-2xl border border-[var(--separator)] bg-[var(--surface)] p-3.5 sm:flex-row sm:flex-wrap sm:items-end sm:gap-2 sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0"
+              >
+                <div className="flex items-center sm:contents">
+                  <span className="flex-1 text-[14px] font-semibold sm:w-5 sm:flex-none sm:pb-2 sm:text-[13px] sm:font-normal sm:text-[var(--muted)]">
+                    <span className="sm:hidden">{fmt(t(lang, "stepN"), { n: index + 1 })}</span>
+                    <span className="hidden sm:inline">{index + 1}</span>
+                  </span>
+                  <div className="flex gap-0.5 sm:order-last sm:ml-auto sm:gap-1">
+                    <Button isIconOnly size="sm" variant="ghost" className="size-11 sm:size-8" aria-label={t(lang, "moveUp")} isDisabled={index === 0} onPress={() => move(index, -1)}>
+                      <ArrowUp size={18} />
+                    </Button>
+                    <Button isIconOnly size="sm" variant="ghost" className="size-11 sm:size-8" aria-label={t(lang, "moveDown")} isDisabled={index === d.steps.length - 1} onPress={() => move(index, 1)}>
+                      <ArrowDown size={18} />
+                    </Button>
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="ghost"
+                      className="size-11 sm:size-8"
+                      aria-label={t(lang, "removeStep")}
+                      isDisabled={d.steps.length <= 2}
+                      onPress={() => set({ steps: d.steps.filter((_, i) => i !== index) })}
+                    >
+                      <X size={18} />
+                    </Button>
+                  </div>
+                </div>
                 <Select
-                      className="min-w-[220px]"
+                  className="w-full sm:w-auto sm:min-w-[220px]"
                   aria-label={t(lang, "stepType")}
                   selectedKey={step.type}
                   onSelectionChange={(key) =>
@@ -149,7 +179,7 @@ export function Agents({ lang, agents, skills, reload }: Props) {
 
                 {step.type === "execute_skill" ? (
                   <Select
-                          className="min-w-[200px]"
+                    className="w-full sm:w-auto sm:min-w-[200px]"
                     aria-label={t(lang, "stepSkill")}
                     selectedKey={step.skill_id ?? null}
                     onSelectionChange={(key) =>
@@ -172,31 +202,13 @@ export function Agents({ lang, agents, skills, reload }: Props) {
                   </Select>
                 ) : null}
 
-                <div className="ml-auto flex gap-1">
-                  <Button isIconOnly size="sm" variant="ghost" aria-label={t(lang, "moveUp")} isDisabled={index === 0} onPress={() => move(index, -1)}>
-                    <ArrowUp size={16} />
-                  </Button>
-                  <Button isIconOnly size="sm" variant="ghost" aria-label={t(lang, "moveDown")} isDisabled={index === d.steps.length - 1} onPress={() => move(index, 1)}>
-                    <ArrowDown size={16} />
-                  </Button>
-                  <Button
-                    isIconOnly
-                    size="sm"
-                    variant="ghost"
-                    aria-label={t(lang, "removeStep")}
-                    isDisabled={d.steps.length <= 2}
-                    onPress={() => set({ steps: d.steps.filter((_, i) => i !== index) })}
-                  >
-                    <X size={16} />
-                  </Button>
-                </div>
               </div>
             ))}
 
             <Button
               variant="outline"
               size="sm"
-              className="w-fit"
+              className="h-11 w-fit sm:h-8"
               isDisabled={d.steps.length >= 4}
               onPress={() => set({ steps: [...d.steps, { type: "multi_query_search" }] })}
             >

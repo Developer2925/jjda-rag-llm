@@ -12,6 +12,7 @@ export function useStudio<T extends Record<string, unknown>>(
   blank: () => T,
   reload: () => Promise<void>,
   savedText: string,
+  autoSelect = true,
 ) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -32,8 +33,16 @@ export function useStudio<T extends Record<string, unknown>>(
   );
 
   useEffect(() => {
-    if (draft === null && items.length > 0 && !isNew) select(String(items[0][idKey]));
-  }, [draft, items, isNew, idKey, select]);
+    // Side by side the form is never empty; on a phone the list is the first screen.
+    if (autoSelect && draft === null && items.length > 0 && !isNew) select(String(items[0][idKey]));
+  }, [autoSelect, draft, items, isNew, idKey, select]);
+
+  const deselect = useCallback(() => {
+    setSelectedId(null);
+    setIsNew(false);
+    setDraft(null);
+    setError(null);
+  }, []);
 
   const startNew = () => {
     setSelectedId(null);
@@ -86,5 +95,5 @@ export function useStudio<T extends Record<string, unknown>>(
     }
   };
 
-  return { selectedId, isNew, draft, setDraft, error, saving, select, startNew, save, duplicate, remove };
+  return { selectedId, isNew, draft, setDraft, error, saving, select, deselect, startNew, save, duplicate, remove };
 }
