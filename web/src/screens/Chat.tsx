@@ -300,10 +300,10 @@ export function Chat({
           ) : null}
 
           {chat.summary ? (
-            <SummaryNotice lang={lang} run={chat.summary} model={chat.model} elapsed={elapsed} />
+            <SummaryNotice lang={lang} run={chat.summary} model={chat.model} elapsed={elapsed} stopping={chat.stopping} onCancel={onStop} />
           ) : null}
 
-          {(chat.stage === "compacting" || chat.stage === "summarizing") && chat.stopping ? (
+          {chat.stage === "compacting" && chat.stopping ? (
             <p className="text-[12px] text-[var(--muted)]">{t(lang, "stopping")}</p>
           ) : null}
 

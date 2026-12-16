@@ -69,6 +69,18 @@ export type SummaryRun = {
   parts: number;
 };
 
+/** The fields that belong to the run in flight, not to the chat on screen. */
+type RunSlice = Pick<ChatState, "busy" | "stage" | "trace" | "startedAt" | "stopping" | "summary" | "compaction" | "model">;
+
+/** The one run in flight (the server allows only one). It survives opening another chat, so its timer and progress are not lost. */
+type LiveRun = {
+  /** Null until the server names the chat (a first message); then the id. */
+  sessionId: string | null;
+  /** The chat it belongs to was left before the server named it: never shown as the open chat. */
+  detached: boolean;
+  slice: RunSlice;
+};
+
 const pctOf = (c: ContextUsage | null): number | null =>
   c && c.used !== null ? Math.min(100, Math.round((c.used / c.limit) * 100)) : null;
 
@@ -139,6 +151,9 @@ export function useChat(
   autoCompact: Record<string, number> = NO_AUTO,
 ) {
   const [state, setState] = useState<ChatState>(EMPTY);
+  /** Chat the running task belongs to; drives the light in the session list. */
+  const [runningId, setRunningId] = useState<string | null>(null);
+  const liveRef = useRef<LiveRun | null>(null);
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const effortRef = useRef(effort);
@@ -165,6 +180,26 @@ export function useChat(
 
   const patch = (next: Partial<ChatState>) =>
     setState((prev) => ({ ...prev, ...next }));
+  /** Is the chat on screen the one the running task belongs to? */
+  const viewing = () => {
+    const live = liveRef.current;
+    return !!live && !live.detached && sessionRef.current === live.sessionId;
+  };
+  /** Patch the screen only while the run's own chat is open. */
+  const viewPatch = (next: Partial<ChatState>) => {
+    if (viewing()) patch(next);
+  };
+  /** Change the run's own fields: always kept on the run, shown only while its chat is open. */
+  const runSet = (next: Partial<RunSlice>) => {
+    const live = liveRef.current;
+    if (!live) return;
+    live.slice = { ...live.slice, ...next };
+    if (viewing()) patch(next);
+  };
+  const beginRun = (sessionId: string | null, slice: RunSlice) => {
+    liveRef.current = { sessionId, detached: false, slice };
+    setRunningId(sessionId);
+  };
   const sendRef = useRef<
     ((text: string, skillId: string | null, model: string) => Promise<void>) | null
   >(null);
@@ -252,7 +287,9 @@ export function useChat(
   const settle = useCallback(
     (outcome: "ok" | "stopped" | "error", canAuto = true) => {
       busyRef.current = false;
-      patch({ busy: false, stage: null, trace: [], startedAt: null, stopping: false });
+      liveRef.current = null;
+      setRunningId(null);
+      patch({ busy: false, stage: null, trace: [], startedAt: null, stopping: false, summary: null });
       onSessionsChanged();
       void syncFiles();
       // A failed run pauses the queue so one error does not fire the rest blindly.
@@ -294,6 +331,17 @@ export function useChat(
       runRef.current = runId;
       steerRef.current = false;
       setPaused(false); // a request sent on purpose resumes a paused queue
+      const slice: RunSlice = {
+        busy: true,
+        stage: "retrieving",
+        trace: applyEvent([], "start", {}, Date.now(), model),
+        startedAt: Date.now(),
+        stopping: false,
+        summary: null,
+        compaction: null,
+        model,
+      };
+      beginRun(sessionRef.current, slice);
       setState((prev) => {
         // The server drops the last request and what followed it; mirror that on screen.
         const lastUser = prev.messages.map((m) => m.role).lastIndexOf("user");
@@ -306,16 +354,10 @@ export function useChat(
         return {
           ...prev,
           messages: [...kept, { role: "user", content: text, attachments: sent ?? [], created_at: new Date().toISOString() }],
-          busy: true,
-          compaction: null,
-          stage: "retrieving",
-          trace: applyEvent([], "start", {}, Date.now(), model),
-          startedAt: Date.now(),
+          ...slice,
           error: null,
-          stopping: false,
           stopped: false,
           skillId,
-          model,
         };
       });
       try {
@@ -331,56 +373,56 @@ export function useChat(
             run_id: runId,
           },
           ({ event, data }) => {
+            const trace = liveRef.current?.slice.trace ?? [];
             if (event === "status")
-              setState((prev) => ({
-                ...prev,
-                stage: String(data.stage ?? ""),
-                trace: applyEvent(prev.trace, event, data, Date.now(), model),
-              }));
-            else if (event === "thinking")
-              setState((prev) => ({ ...prev, trace: applyEvent(prev.trace, event, data, Date.now(), model) }));
+              runSet({ stage: String(data.stage ?? ""), trace: applyEvent(trace, event, data, Date.now(), model) });
+            else if (event === "thinking") runSet({ trace: applyEvent(trace, event, data, Date.now(), model) });
             else if (event === "citations") {
               citations = (data.citations as Citation[]) ?? [];
-              setState((prev) => ({ ...prev, trace: applyEvent(prev.trace, event, data, Date.now(), model) }));
-            } else if (event === "answer")
-              setState((prev) => ({
-                ...prev,
-                trace: [],
-                messages: [
-                  ...prev.messages,
-                  {
-                    role: "assistant",
-                    content: String(data.text ?? ""),
-                    citations,
-                    mode_used: data.general === true && !skillId ? "general" : undefined,
-                    created_at: new Date().toISOString(),
-                    typing: true,
-                    trace: prev.trace.length ? finishSteps(prev.trace, "done", Date.now()) : undefined,
-                  },
-                ],
-              }));
-            else if (event === "error") {
+              runSet({ trace: applyEvent(trace, event, data, Date.now(), model) });
+            } else if (event === "answer") {
+              runSet({ trace: [] });
+              // Another chat is open: its list is not touched; this answer is read from the server when the chat is opened.
+              if (viewing())
+                setState((prev) => ({
+                  ...prev,
+                  messages: [
+                    ...prev.messages,
+                    {
+                      role: "assistant",
+                      content: String(data.text ?? ""),
+                      citations,
+                      mode_used: data.general === true && !skillId ? "general" : undefined,
+                      created_at: new Date().toISOString(),
+                      typing: true,
+                      trace: trace.length ? finishSteps(trace, "done", Date.now()) : undefined,
+                    },
+                  ],
+                }));
+            } else if (event === "error") {
               outcome = "error";
-              setState((prev) => ({
-                ...prev,
-                trace: finishSteps(prev.trace, "error", Date.now()),
-                error: data.code === "model_unavailable" ? "offline" : "fail",
-              }));
+              runSet({ trace: finishSteps(trace, "error", Date.now()) });
+              viewPatch({ error: data.code === "model_unavailable" ? "offline" : "fail" });
             } else if (event === "stopped") {
               outcome = "stopped";
-              patch({ stopped: true });
+              viewPatch({ stopped: true });
             } else if (event === "done") {
-              sessionRef.current = String(
-                data.session_id ?? sessionRef.current ?? "",
-              );
-              patch({ sessionId: sessionRef.current });
+              const named = String(data.session_id ?? sessionRef.current ?? "");
+              const live = liveRef.current;
+              const shown = viewing();
+              if (live) live.sessionId = named;
+              setRunningId(named || null);
+              if (shown) {
+                sessionRef.current = named;
+                patch({ sessionId: named });
+              }
             }
           },
         );
       } catch (err) {
         outcome = "error";
         const code = err instanceof ApiError ? err.message : "";
-        patch({
+        viewPatch({
           compaction: null,
           error:
             code === "busy"
@@ -410,16 +452,18 @@ export function useChat(
       modelRef.current = model;
       const runId = crypto.randomUUID();
       runRef.current = runId;
-      patch({
+      const slice: RunSlice = {
         busy: true,
         stage: "compacting",
+        trace: [],
         compaction: { phase: "running", auto, fromPct, limitPct, toPct: null },
+        summary: null,
         startedAt: Date.now(),
-        error: null,
         stopping: false,
-        stopped: false,
         model,
-      });
+      };
+      beginRun(id, slice);
+      patch({ ...slice, error: null, stopped: false });
       let outcome: "ok" | "stopped" | "error" = "ok";
       let result: CompactResult | null = null;
       try {
@@ -428,15 +472,17 @@ export function useChat(
         if (result.compacted) {
           // The checkpoint and the new (estimated) use come from the server, which is what a reload shows.
           const ctx = await refreshContext({ fromPct, auto });
-          patch({ compaction: { phase: "done", auto, fromPct, limitPct, toPct: pctOf(ctx) } });
-          doneTimer.current = setTimeout(() => patch({ compaction: null }), 8000);
-        } else {
+          if (sessionRef.current === id) {
+            patch({ compaction: { phase: "done", auto, fromPct, limitPct, toPct: pctOf(ctx) } });
+            doneTimer.current = setTimeout(() => patch({ compaction: null }), 8000);
+          }
+        } else if (sessionRef.current === id) {
           patch({ compaction: null });
         }
       } catch (err) {
         outcome = "error";
         const code = err instanceof ApiError ? err.message : "";
-        patch({
+        viewPatch({
           error:
             code === "busy" ? "busy" : code === "model_unavailable" ? "offline" : "fail",
         });
@@ -460,18 +506,19 @@ export function useChat(
       modelRef.current = model;
       const runId = crypto.randomUUID();
       runRef.current = runId;
-      patch({
-        sessionId: id, // a chat started from Home has no id in the screen state yet; this opens it
+      const slice: RunSlice = {
         busy: true,
         stage: "summarizing",
+        trace: [],
         summary: { name, stage: "starting", i: 0, n: 0, first: null, last: null, parts: 0 },
         compaction: null,
         startedAt: Date.now(),
-        error: null,
         stopping: false,
-        stopped: false,
         model,
-      });
+      };
+      beginRun(id, slice);
+      // A chat started from Home has no id in the screen state yet; this opens it.
+      patch({ ...slice, sessionId: id, error: null, stopped: false });
       let outcome: "ok" | "stopped" | "error" = "ok";
       let code = "";
       let parts = 0;
@@ -481,7 +528,7 @@ export function useChat(
           if (e.event === "progress") {
             const stage = String(d.stage) as SummaryRun["stage"];
             if (stage === "part") parts = Number(d.n) || 0;
-            patch({
+            runSet({
               summary: {
                 name,
                 stage,
@@ -507,8 +554,7 @@ export function useChat(
         outcome = "error";
         code = err instanceof ApiError ? err.message : "";
       } finally {
-        if (outcome === "error") patch({ error: code === "busy" ? "busy" : code === "model_unavailable" ? "offline" : "fail" });
-        patch({ summary: null });
+        if (outcome === "error") viewPatch({ error: code === "busy" ? "busy" : code === "model_unavailable" ? "offline" : "fail" });
         settle(outcome, false);
       }
       return outcome;
@@ -543,7 +589,7 @@ export function useChat(
   const requestSteer = () => {
     steerRef.current = true;
     setPaused(false);
-    patch({ stopping: true });
+    runSet({ stopping: true });
     void stopChat(runRef.current).catch(() => undefined);
   };
 
@@ -552,7 +598,7 @@ export function useChat(
     if (!busyRef.current) return;
     steerRef.current = false;
     setPaused(true);
-    patch({ stopping: true });
+    runSet({ stopping: true });
     void stopChat(runRef.current).catch(() => undefined);
   }, []);
 
@@ -588,15 +634,21 @@ export function useChat(
     queueRef.current = [];
     pausedRef.current = false;
     sessionRef.current = id;
+    // A run that belongs to a chat left before the server named it stays hidden.
+    if (liveRef.current && liveRef.current.sessionId === null) liveRef.current.detached = true;
     const messages = await getMessages(id);
+    // Coming back to the chat a task is running in: its timer and progress come back with it.
+    const live = liveRef.current && liveRef.current.sessionId === id ? liveRef.current : null;
+    if (live) live.detached = false;
     setState({
       ...EMPTY,
       sessionId: id,
       messages,
       skillId: skillFromMessages(messages),
       model: modelFromMessages(messages),
+      ...(live ? live.slice : {}),
     });
-    modelRef.current = modelFromMessages(messages);
+    modelRef.current = live ? live.slice.model : modelFromMessages(messages);
     void refreshContext();
     return messages.length;
   }, [refreshContext]);
@@ -616,11 +668,13 @@ export function useChat(
     queueRef.current = [];
     pausedRef.current = false;
     sessionRef.current = null;
+    if (liveRef.current && liveRef.current.sessionId === null) liveRef.current.detached = true;
     setState(EMPTY);
   }, []);
 
   return {
     state,
+    runningId,
     send,
     compact,
     summarize,

@@ -430,9 +430,9 @@ textarea::-webkit-scrollbar-thumb {
   }
 }
 
-/* "Open now" light in the session list: a slow pulse of opacity only; still when motion is reduced. */
+/* "Working" light in the session list: a pulse of opacity only; still when motion is reduced. */
 .live-dot {
-  animation: live-dot 1.8s ease-in-out infinite;
+  animation: live-dot 1.2s ease-in-out infinite;
 }
 @keyframes live-dot {
   50% {

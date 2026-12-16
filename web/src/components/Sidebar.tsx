@@ -14,6 +14,8 @@ type Props = {
   status: Status | null;
   sessions: Session[];
   activeSessionId: string | null;
+  /** The chat a model task is running in, open or not. */
+  runningSessionId: string | null;
   onView: (view: View) => void;
   onNewChat: () => void;
   onOpenSession: (id: string) => void;
@@ -41,9 +43,14 @@ function Highlight({ text, query }: { text: string; query: string }) {
   );
 }
 
-/** The light of the chat that is open now. Decorative: the row itself carries aria-current. */
-function LiveDot() {
-  return <span aria-hidden="true" className="live-dot size-[7px] shrink-0 rounded-full" style={{ backgroundColor: "var(--success)" }} />;
+/** The light of a chat a model task is running in, open or not. Idle chats, open or not, have none. */
+function WorkingDot({ label }: { label: string }) {
+  return (
+    <>
+      <span aria-hidden="true" className="live-dot size-[7px] shrink-0 rounded-full" style={{ backgroundColor: "var(--success)" }} />
+      <span className="sr-only">{label}</span>
+    </>
+  );
 }
 
 // Active row = --default fill with normal text (not the accent-coloured secondary variant).
@@ -56,6 +63,7 @@ export function Sidebar({
   status,
   sessions,
   activeSessionId,
+  runningSessionId,
   onView,
   onNewChat,
   onOpenSession,
@@ -77,6 +85,7 @@ export function Sidebar({
   const recent = sessions.filter((s) => !s.pinned).slice(0, 30);
   const row = (s: Session) => {
     const open = view === "chat" && s.id === activeSessionId;
+    const working = s.id === runningSessionId;
     return (
       <div key={s.id} className="group relative">
         <Button
@@ -85,7 +94,7 @@ export function Sidebar({
           className={`${rowClass(open)} pr-9`}
           onPress={() => onOpenSession(s.id)}
         >
-          {open ? <LiveDot /> : null}
+          {working ? <WorkingDot label={t(lang, "chatWorking")} /> : null}
           <span className="truncate">{s.title}</span>
           {s.pinned ? <PushPin size={13} weight="fill" aria-label={t(lang, "pinnedChats")} className="ml-auto shrink-0 text-[var(--muted)]" /> : null}
         </Button>
@@ -226,7 +235,7 @@ export function Sidebar({
                   onPress={() => onOpenSession(hit.id)}
                 >
                   <span className="flex w-full items-center gap-2 truncate text-[14px] font-medium">
-                    {view === "chat" && hit.id === activeSessionId ? <LiveDot /> : null}
+                    {hit.id === runningSessionId ? <WorkingDot label={t(lang, "chatWorking")} /> : null}
                     <span className="truncate">
                       <Highlight text={hit.title} query={q} />
                     </span>

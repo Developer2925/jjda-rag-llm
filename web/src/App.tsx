@@ -348,6 +348,7 @@ export default function App() {
       status={status}
       sessions={sessions}
       activeSessionId={chat.state.sessionId}
+      runningSessionId={chat.runningId}
       mode={mode}
       onMode={changeMode}
       query={query}
