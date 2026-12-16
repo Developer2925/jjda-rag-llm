@@ -1,10 +1,8 @@
-import type { CSSProperties } from "react";
 import { Button, ListBox, Select, Surface, TextArea, TextField, Tooltip } from "@heroui/react";
 import { ArrowUp } from "@phosphor-icons/react";
 import { t, type Lang } from "../i18n";
 import type { Skill } from "../api";
 
-const COMPOSER_SHADOW = "0 6px 24px rgba(20,20,19,0.06)";
 
 type Props = {
   lang: Lang;
@@ -56,13 +54,13 @@ export function Composer({
   );
 
   return (
-    <div style={{ "--surface-shadow": COMPOSER_SHADOW } as CSSProperties}>
-      <Surface variant="default" className="w-full rounded-[20px] border border-[var(--border)] p-3 transition-colors duration-150 focus-within:border-[var(--field-border-focus)]">
+    <div>
+      <Surface variant="default" className="field-card w-full rounded-[20px] border-0 p-3">
         <div className={compact ? "flex items-end gap-2" : undefined}>
           <TextField value={value} onChange={onChange} aria-label={label} className="w-full">
             <TextArea
               variant="secondary"
-              className="resize-none border-0 bg-transparent shadow-none"
+              className="field-bare resize-none"
               placeholder={label}
               rows={compact ? 1 : 3}
               onKeyDown={(event) => {
@@ -87,7 +85,7 @@ export function Composer({
                   if (key != null) onSkill?.(String(key));
                 }}
               >
-                <Select.Trigger className="border-0 bg-transparent shadow-none data-[focus-visible=true]:bg-default">
+                <Select.Trigger className="field-bare">
                   <Select.Value />
                   <Select.Indicator />
                 </Select.Trigger>
@@ -111,7 +109,7 @@ export function Composer({
                   if (key != null) onModel?.(String(key));
                 }}
               >
-                <Select.Trigger className="border-0 bg-transparent shadow-none data-[focus-visible=true]:bg-default">
+                <Select.Trigger className="field-bare">
                   <Select.Value />
                   <Select.Indicator />
                 </Select.Trigger>

@@ -127,18 +127,52 @@ body {
 .answer li::marker { color: var(--muted); }
 .answer strong { font-weight: 600; }
 
-/* Text fields: no focus ring (user request, decision log 10). HeroUI draws the ring as a 2px
-   box-shadow from the --tw-ring-* variables; zeroing them keeps the autofill cover and the
-   invalid-field outline intact. The border still darkens on focus (--field-border-focus). */
+/* Fields (Input, TextArea, Select trigger, composer card): no border, no shadow, no focus
+   ring (user request, decision log 14). They stay findable through a tinted fill that
+   steps up on hover and focus. Tokens are overridden rather than box-shadow itself, so the
+   autofill cover and the invalid-field outline keep working. */
+:root {
+  --field-fill: color-mix(in oklab, var(--default) 50%, var(--background));
+  --field-fill-hover: color-mix(in oklab, var(--default) 70%, var(--background));
+  --field-fill-focus: color-mix(in oklab, var(--default) 90%, var(--background));
+}
+.input,
+.textarea,
+.select__trigger,
+.field-card {
+  --field-shadow: 0 0 #0000;
+  --field-border: transparent;
+  --field-border-focus: transparent;
+  --tw-ring-shadow: 0 0 #0000;
+  --tw-ring-offset-shadow: 0 0 #0000;
+  border-color: transparent;
+  background-color: var(--field-fill);
+  transition: background-color 150ms ease;
+}
+.input:hover,
+.textarea:hover,
+.select__trigger:hover,
+.field-card:hover {
+  background-color: var(--field-fill-hover);
+}
 .input:focus,
 .input[data-focused="true"],
 .textarea:focus,
 .textarea[data-focused="true"],
 .select__trigger:focus,
-.select__trigger:focus-visible,
+.select__trigger[data-focus-visible="true"],
 .select__trigger[data-focused="true"],
-.select__trigger[data-focus-visible="true"] {
+.field-card:focus-within {
   --tw-ring-shadow: 0 0 #0000;
   --tw-ring-offset-shadow: 0 0 #0000;
+  background-color: var(--field-fill-focus);
 }
 
+/* Selectors that sit inside the filled composer card: no fill of their own until hovered or focused. */
+.select__trigger.field-bare { background-color: transparent; }
+.select__trigger.field-bare:hover,
+.select__trigger.field-bare:focus,
+.select__trigger.field-bare[data-focus-visible="true"] { background-color: var(--field-fill-focus); }
+.textarea.field-bare,
+.textarea.field-bare:hover,
+.textarea.field-bare:focus { background-color: transparent; }
