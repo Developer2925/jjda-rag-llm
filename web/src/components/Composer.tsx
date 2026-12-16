@@ -141,6 +141,32 @@ export function Composer({
     </div>
   );
 
+  const modelOptions = model && !models.includes(model) ? [model, ...models] : models;
+  const modelSelect = (
+    <Select
+      variant="secondary"
+      aria-label={t(lang, "modelLabel")}
+      selectedKey={model}
+      onSelectionChange={(key) => {
+        if (key != null) onModel?.(String(key));
+      }}
+    >
+      <Select.Trigger className="field-bare">
+        <Select.Value />
+        <Select.Indicator />
+      </Select.Trigger>
+      <Select.Popover>
+        <ListBox>
+          {modelOptions.map((name) => (
+            <ListBox.Item key={name} id={name}>
+              {name}
+            </ListBox.Item>
+          ))}
+        </ListBox>
+      </Select.Popover>
+    </Select>
+  );
+
   return (
     <div>
       <Surface
@@ -152,7 +178,12 @@ export function Composer({
         onBlur={(event) => {
           const next = event.relatedTarget as Element | null;
           // Moving to a button here, or into the ring's popover, is still "inside".
-          if (next && (event.currentTarget.contains(next) || next.closest('[role="dialog"]'))) return;
+          if (
+            next &&
+            (event.currentTarget.contains(next) || next.closest('[role="dialog"],[role="listbox"]'))
+          ) {
+            return;
+          }
           setFocused(false);
         }}
       >
@@ -193,6 +224,15 @@ export function Composer({
             </div>
           </div>
         ) : null}
+        {compact && models.length > 0 ? (
+          <div
+            className={`absolute bottom-3 left-3 transition-[opacity,visibility] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+              footer ? "visible opacity-100" : "invisible opacity-0"
+            }`}
+          >
+            {modelSelect}
+          </div>
+        ) : null}
         {compact ? sendButton : null}
 
         {compact ? null : (
@@ -222,28 +262,7 @@ export function Composer({
                 </Select.Popover>
               </Select>
 
-              <Select
-                variant="secondary"
-                aria-label={t(lang, "modelLabel")}
-                selectedKey={model}
-                onSelectionChange={(key) => {
-                  if (key != null) onModel?.(String(key));
-                }}
-              >
-                <Select.Trigger className="field-bare">
-                  <Select.Value />
-                  <Select.Indicator />
-                </Select.Trigger>
-                <Select.Popover>
-                  <ListBox>
-                    {models.map((name) => (
-                      <ListBox.Item key={name} id={name}>
-                        {name}
-                      </ListBox.Item>
-                    ))}
-                  </ListBox>
-                </Select.Popover>
-              </Select>
+              {modelSelect}
             </div>
             {sendButton}
           </div>

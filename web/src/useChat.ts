@@ -82,6 +82,11 @@ function skillFromMessages(messages: Message[]): string | null {
   return mode.startsWith("skill:") ? mode.slice(6) : null;
 }
 
+/** The model a stored chat last answered with; the default for a chat with no answer yet. */
+function modelFromMessages(messages: Message[]): string {
+  return [...messages].reverse().find((m) => m.model_used)?.model_used ?? EMPTY.model;
+}
+
 export function useChat(onSessionsChanged: () => void) {
   const [state, setState] = useState<ChatState>(EMPTY);
   const sessionRef = useRef<string | null>(null);
@@ -395,10 +400,18 @@ export function useChat(onSessionsChanged: () => void) {
       sessionId: id,
       messages,
       skillId: skillFromMessages(messages),
+      model: modelFromMessages(messages),
     });
+    modelRef.current = modelFromMessages(messages);
     void refreshContext();
     return messages.length;
   }, [refreshContext]);
+
+  /** Pick the model for the next requests (and compactions) of this chat. */
+  const setModel = useCallback((model: string) => {
+    modelRef.current = model;
+    setState((prev) => ({ ...prev, model }));
+  }, []);
 
   const reset = useCallback(() => {
     queueRef.current = [];
@@ -413,6 +426,7 @@ export function useChat(onSessionsChanged: () => void) {
     compact,
     autoK,
     setAutoK,
+    setModel,
     submit,
     stop,
     steerQueued,

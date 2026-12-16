@@ -241,6 +241,8 @@ export default function App() {
               onResume={chat.resume}
               autoK={chat.autoK}
               onAutoK={chat.setAutoK}
+              models={models}
+              onModel={chat.setModel}
               onCompact={() => void compactNow()}
               onOpenLibrary={() => go("library")}
               panelOpen={panelOpen}

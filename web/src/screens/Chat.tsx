@@ -26,6 +26,8 @@ type Props = {
   onResume: () => void;
   autoK: number;
   onAutoK: (k: number) => void;
+  models: string[];
+  onModel: (name: string) => void;
   onCompact: () => void;
   onOpenLibrary: () => void;
   panelOpen: boolean;
@@ -47,7 +49,7 @@ function useElapsed(startedAt: number | null) {
 }
 
 export function Chat({
-  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, onCompact, onOpenLibrary, panelOpen, onPanel,
+  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, models, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
 }: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
@@ -231,6 +233,9 @@ export function Chat({
             onStop={onStop}
             stopping={chat.stopping}
             busy={chat.busy}
+            models={models}
+            model={chat.model}
+            onModel={onModel}
             leading={
               chat.sessionId ? (
                 <ContextRing
