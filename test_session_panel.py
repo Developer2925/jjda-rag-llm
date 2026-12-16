@@ -1,0 +1,312 @@
+"""Session panel data tests: token usage, details, export. Run: .venv/bin/python test_session_panel.py
+
+Real memory_db against a throw-away SQLite file. No Ollama, no network: urlopen is faked.
+"""
+import asyncio
+import io
+import json
+import sqlite3
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+import memory_db as mdb
+
+RESULTS = []
+
+
+def check(name):
+    def deco(fn):
+        try:
+            fn()
+            RESULTS.append((name, True, ""))
+            print(f"[PASS] {name}")
+        except Exception as exc:  # noqa: BLE001
+            RESULTS.append((name, False, repr(exc)))
+            print(f"[FAIL] {name}: {exc!r}")
+            traceback.print_exc(limit=3)
+        return fn
+
+    return deco
+
+
+TMP = Path(tempfile.mkdtemp(prefix="jjda_panel_"))
+mdb.DB_PATH = TMP / "chat.db"
+mdb.init_db()
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def fake_urlopen(prompt_tokens, completion_tokens, timings=None):
+    def _open(request, timeout=0):
+        body = {"message": {"content": "回答です。"}}
+        if prompt_tokens is not None:
+            body["prompt_eval_count"] = prompt_tokens
+            body["eval_count"] = completion_tokens
+        if timings:
+            body.update(timings)
+        return FakeResponse(json.dumps(body).encode("utf-8"))
+
+    return _open
+
+
+def seed():
+    sid = mdb.create_session("待合室で転倒", "patient")
+    mdb.append_message(sid, "user", "転倒しました")
+    cite = lambda page, title, score: {  # noqa: E731
+        "volume": "79", "issue": "06", "page": page, "article_title": title,
+        "snippet": f"p{page} text", "score": score,
+    }
+    mdb.append_message(
+        sid, "assistant", "1. 分類\n- 頭部外傷", mode_used="skill:emergency_triage",
+        model_used="qwen3:8b", citations=[cite(14, "７．インシデントレポート", 0.6), cite(9, "ハインリッヒ", 0.9)],
+        prompt_tokens=1000, completion_tokens=100,
+    )
+    mdb.append_message(sid, "user", "もう少し詳しく")
+    mdb.append_message(
+        sid, "assistant", "詳細です", mode_used="skill:emergency_triage", model_used="qwen3:8b",
+        citations=[cite(14, "７．インシデントレポート", 0.83)], prompt_tokens=1500, completion_tokens=200,
+    )
+    return sid
+
+
+@check("a. init_db adds the token columns to an old database without losing rows")
+def _():
+    old = TMP / "old.db"
+    conn = sqlite3.connect(old)
+    conn.executescript(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, affected_party TEXT NOT NULL DEFAULT 'patient',"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,"
+        " content TEXT NOT NULL, mode_used TEXT, model_used TEXT, citations_json TEXT, trace_json TEXT, created_at TEXT NOT NULL);"
+        "INSERT INTO sessions VALUES ('old1','t','patient','2026-12-15T00:00:00+00:00','2026-12-15T00:00:00+00:00');"
+        "INSERT INTO messages (session_id, role, content, created_at) VALUES ('old1','user','hi','2026-12-15T00:00:00+00:00');"
+    )
+    conn.commit()
+    conn.close()
+    keep = mdb.DB_PATH
+    mdb.DB_PATH = old
+    try:
+        mdb.init_db()
+        mdb.init_db()  # idempotent
+        rows = mdb.get_messages("old1")
+        assert rows[0]["content"] == "hi" and rows[0]["prompt_tokens"] is None, rows
+    finally:
+        mdb.DB_PATH = keep
+
+
+@check("b. call_ollama adds Ollama's token counts to the active usage scope; none outside a scope")
+def _():
+    real = mdb.urllib.request.urlopen
+    try:
+        mdb.urllib.request.urlopen = fake_urlopen(120, 30)
+        assert mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}]) == "回答です。"  # no scope: no error
+        usage = mdb.begin_usage()
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+        assert (usage["prompt"], usage["completion"]) == (240, 60), usage
+        usage = mdb.begin_usage()
+        mdb.urllib.request.urlopen = fake_urlopen(None, None)  # Ollama sent no counts
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+        assert (usage["prompt"], usage["completion"]) == (0, 0), usage
+    finally:
+        mdb.urllib.request.urlopen = real
+
+
+@check("c. usage scope set in an async task is filled by calls made in the threadpool")
+def _():
+    from starlette.concurrency import run_in_threadpool
+
+    real = mdb.urllib.request.urlopen
+    mdb.urllib.request.urlopen = fake_urlopen(50, 5)
+
+    async def go():
+        usage = mdb.begin_usage()
+        await run_in_threadpool(mdb.call_ollama, "qwen3:8b", [{"role": "user", "content": "x"}])
+        return usage
+
+    try:
+        usage = asyncio.run(go())
+    finally:
+        mdb.urllib.request.urlopen = real
+    assert (usage["prompt"], usage["completion"]) == (50, 5), usage
+
+
+@check("d. session_details: counts, tokens, context use, model, skill, deduped sources")
+def _():
+    sid = seed()
+    d = mdb.session_details(sid)
+    assert d["session"]["id"] == sid and d["session"]["title"] == "待合室で転倒", d["session"]
+    assert (d["messages_total"], d["user_messages"], d["assistant_messages"]) == (4, 2, 2), d
+    assert d["tokens"] == {"input": 2500, "output": 300, "total": 2800}, d["tokens"]
+    assert d["context_limit"] == mdb.clamp_num_ctx(mdb.NUM_CTX), d["context_limit"]
+    assert d["context_used"] == 1700, d["context_used"]  # latest turn: 1500 + 200
+    assert d["model"] == "qwen3:8b" and d["skill_id"] == "emergency_triage" and d["agent_id"] is None, d
+    assert d["network"] == "local" and d["provider"] == "ollama", d
+    src = d["sources"]
+    assert [(s["page"], s["score"], s["count"]) for s in src] == [(9, 0.9, 1), (14, 0.83, 2)], src
+    assert [m["role"] for m in d["messages"]] == ["user", "assistant", "user", "assistant"], d["messages"]
+    assert "content" not in d["messages"][0], "the list view must not carry message text"
+    assert mdb.session_details("00000000-0000-4000-8000-000000000000") is None
+
+
+@check("e. session_details: sessions saved before token tracking report null, not zero")
+def _():
+    sid = mdb.create_session("old", "patient")
+    mdb.append_message(sid, "user", "q")
+    mdb.append_message(sid, "assistant", "a", mode_used="chat", model_used="qwen2.5:7b")
+    d = mdb.session_details(sid)
+    assert d["tokens"] == {"input": None, "output": None, "total": None}, d["tokens"]
+    assert d["context_used"] is None and d["skill_id"] is None and d["model"] == "qwen2.5:7b", d
+
+
+@check("f. Markdown export: header, roles, JST times, sources, privacy note, no raw ids leaking paths")
+def _():
+    sid = seed()
+    md = mdb.session_export_markdown(sid)
+    assert md.startswith("# 待合室で転倒\n"), md[:40]
+    for needle in ("JJDA Assist", sid, "Network: local only", "## 1. User", "## 2. Assistant", "qwen3:8b",
+                   "Vol.79 No.06 p.14", "７．インシデントレポート", "0.83", "JST", "personal information"):
+        assert needle in md, needle
+    import re
+    assert "+09:00" not in md and not re.search(r"\dT\d", md), "times must read as plain JST, not ISO"
+    assert mdb.session_export_markdown("00000000-0000-4000-8000-000000000000") is None
+
+
+@check("g. JSON export: full text, citations, tokens, exported_at in JST")
+def _():
+    sid = seed()
+    j = mdb.session_export_json(sid)
+    assert j["app"] == "JJDA Assist" and j["exported_at"].endswith("+09:00"), j["exported_at"]
+    assert j["session"]["id"] == sid and len(j["messages"]) == 4, j["session"]
+    a = j["messages"][1]
+    assert a["role"] == "assistant" and "頭部外傷" in a["content"], a
+    assert a["prompt_tokens"] == 1000 and a["citations"][0]["page"] == 14, a
+    json.dumps(j, ensure_ascii=False)  # serialisable
+    assert mdb.session_export_json("00000000-0000-4000-8000-000000000000") is None
+
+
+@check("h. Ollama timings (ns) are summed in the usage scope, bad values ignored")
+def _():
+    real = mdb.urllib.request.urlopen
+    try:
+        t = {"load_duration": 2_000_000_000, "prompt_eval_duration": 500_000_000,
+             "eval_duration": 4_000_000_000, "total_duration": 7_000_000_000}
+        mdb.urllib.request.urlopen = fake_urlopen(100, 40, t)
+        usage = mdb.begin_usage()
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+        assert usage["calls"] == 2 and usage["load_ns"] == 4_000_000_000, usage
+        assert usage["prompt_ns"] == 1_000_000_000 and usage["eval_ns"] == 8_000_000_000, usage
+        usage = mdb.begin_usage()
+        mdb.urllib.request.urlopen = fake_urlopen(1, 1, {"eval_duration": "x", "load_duration": -5, "prompt_eval_duration": True})
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+        assert usage["eval_ns"] == 0 and usage["load_ns"] == 0 and usage["prompt_ns"] == 0, usage
+    finally:
+        mdb.urllib.request.urlopen = real
+
+
+@check("i. build_turn_metrics: ms, tokens per second, nulls when unmeasurable")
+def _():
+    usage = {"prompt": 800, "completion": 200, "load_ns": 1_500_000_000,
+             "prompt_ns": 400_000_000, "eval_ns": 5_000_000_000, "calls": 1}
+    m = mdb.build_turn_metrics(usage, total_s=9.1234, outcome="ok", retrieval_s=0.25,
+                               generation_s=8.5, hit_count=5, top_score=0.912, ungrounded=True)
+    assert m["total_ms"] == 9123 and m["retrieval_ms"] == 250 and m["generation_ms"] == 8500, m
+    assert m["load_ms"] == 1500 and m["gen_tps"] == 40.0 and m["prompt_tps"] == 2000.0, m
+    assert m["hits"] == 5 and m["top_score"] == 0.912 and m["ungrounded"] is True, m
+    assert m["outcome"] == "ok" and m["calls"] == 1, m
+    empty = mdb.build_turn_metrics(mdb.begin_usage(), total_s=0.02, outcome="no_sources", retrieval_s=0.01)
+    assert empty["gen_tps"] is None and empty["prompt_tps"] is None and empty["generation_ms"] is None, empty
+    assert empty["hits"] == 0 and empty["top_score"] is None and empty["ungrounded"] is False, empty
+    json.dumps(m)
+
+
+@check("j. metrics_json column is migrated in and round-trips through append/get_messages")
+def _():
+    sid = mdb.create_session("m", "patient")
+    mdb.append_message(sid, "user", "q")
+    metrics = {"total_ms": 1234, "outcome": "ok"}
+    mdb.append_message(sid, "assistant", "a", metrics=metrics)
+    mdb.append_message(sid, "assistant", "old")  # saved without metrics
+    rows = mdb.get_messages(sid)
+    assert rows[1]["metrics"] == metrics and rows[2]["metrics"] is None and rows[0]["metrics"] is None, rows
+    keep = mdb.DB_PATH
+    old = TMP / "old2.db"
+    conn = sqlite3.connect(old)
+    conn.executescript("""CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, affected_party TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+      mode_used TEXT, model_used TEXT, citations_json TEXT, trace_json TEXT, created_at TEXT NOT NULL);""")
+    conn.commit(); conn.close()
+    try:
+        mdb.DB_PATH = old
+        mdb.init_db(); mdb.init_db()  # idempotent
+        cols = {r[1] for r in sqlite3.connect(old).execute("PRAGMA table_info(messages)")}
+        assert {"prompt_tokens", "completion_tokens", "metrics_json"} <= cols, cols
+    finally:
+        mdb.DB_PATH = keep
+
+
+@check("k. session_details: per-turn series and summary (averages, peaks, grounded rate, by model)")
+def _():
+    sid = mdb.create_session("perf", "patient")
+    def turn(model, total, gen_tps, outcome, ungrounded, pt, ct, top=0.9, hits=3):
+        mdb.append_message(sid, "user", "q")
+        mdb.append_message(sid, "assistant", "a", model_used=model, mode_used="chat", prompt_tokens=pt, completion_tokens=ct,
+                           metrics={"total_ms": total, "retrieval_ms": 100, "generation_ms": total - 100, "load_ms": 0,
+                                    "gen_tps": gen_tps, "prompt_tps": 500.0, "hits": hits, "top_score": top,
+                                    "ungrounded": ungrounded, "outcome": outcome, "steps": None, "calls": 1})
+    turn("qwen3:8b", 8000, 30.0, "ok", False, 1000, 200)
+    turn("qwen3:8b", 12000, 20.0, "ok", True, 3000, 300)
+    turn("qwen2.5:7b", 4000, 50.0, "ok", False, 900, 100)
+    turn("qwen3:8b", 50, None, "no_sources", False, 0, 0, top=None, hits=0)
+    mdb.append_message(sid, "user", "q")
+    mdb.append_message(sid, "assistant", "legacy", model_used="qwen3:8b")  # no metrics
+    d = mdb.session_details(sid)
+    assert len(d["turns"]) == 5, d["turns"]
+    assert d["turns"][0]["index"] == 1 and d["turns"][0]["metrics"]["total_ms"] == 8000
+    assert d["turns"][4]["metrics"] is None
+    s = d["summary"]
+    assert s["turns_measured"] == 4, s
+    assert s["avg_total_ms"] == round((8000 + 12000 + 4000) / 3), s            # only turns that called the model
+    assert s["max_total_ms"] == 12000, s
+    assert s["avg_gen_tps"] == round((30 + 20 + 50) / 3, 1), s
+    assert s["peak_context"] == 3300, s
+    assert s["ungrounded_turns"] == 1 and s["no_source_turns"] == 1 and s["fallback_turns"] == 0, s
+    assert s["grounded_rate"] == round(2 / 3, 2), s                            # ok and not flagged, of answered turns
+    models = {m["model"]: m for m in s["by_model"]}
+    assert models["qwen3:8b"]["turns"] == 2 and models["qwen2.5:7b"]["turns"] == 1, models
+    assert models["qwen2.5:7b"]["avg_gen_tps"] == 50.0 and models["qwen3:8b"]["ungrounded_turns"] == 1, models
+    empty = mdb.session_details(mdb.create_session("none", "patient"))
+    assert empty["summary"]["turns_measured"] == 0 and empty["summary"]["avg_total_ms"] is None, empty["summary"]
+
+
+@check("l. a corrupt metrics_json reads as no metrics, never breaks the session")
+def _():
+    sid = mdb.create_session("bad", "patient")
+    mdb.append_message(sid, "user", "q")
+    mid = mdb.append_message(sid, "assistant", "a", metrics={"total_ms": 1})
+    with mdb.get_conn() as conn:
+        conn.execute("UPDATE messages SET metrics_json = ? WHERE id = ?", ("{not json", mid))
+        conn.execute("UPDATE messages SET metrics_json = ? WHERE id = ?", ("[1,2]", mid + 0))
+    rows = mdb.get_messages(sid)
+    assert rows[1]["metrics"] is None, rows[1]
+    assert mdb.session_details(sid)["summary"]["turns_measured"] == 0
+
+
+def main():
+    failed = [n for n, ok, _ in RESULTS if not ok]
+    print()
+    print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

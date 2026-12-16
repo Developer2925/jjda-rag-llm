@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import contextvars
 import socket
 import sqlite3
 import subprocess
@@ -21,9 +22,9 @@ import unicodedata
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -326,6 +327,70 @@ def strip_think(text: Optional[str]) -> str:
     return out.strip()
 
 
+# Token counts Ollama reports (prompt_eval_count / eval_count) are summed into the dict of the
+# active scope. The server opens one scope per chat turn; the dict is shared by reference, so
+# calls made in worker threads (run_in_threadpool copies the context) still fill it.
+_USAGE: "contextvars.ContextVar[Optional[Dict[str, int]]]" = contextvars.ContextVar(
+    "jjda_usage", default=None
+)
+
+
+def begin_usage() -> Dict[str, int]:
+    scope = {"prompt": 0, "completion": 0, "load_ns": 0, "prompt_ns": 0, "eval_ns": 0, "calls": 0}
+    _USAGE.set(scope)
+    return scope
+
+
+def _record_usage(body: Dict[str, Any]) -> None:
+    scope = _USAGE.get()
+    if scope is None:
+        return
+    scope["calls"] += 1
+    for key, field in (
+        ("prompt", "prompt_eval_count"),
+        ("completion", "eval_count"),
+        ("load_ns", "load_duration"),  # nanoseconds
+        ("prompt_ns", "prompt_eval_duration"),
+        ("eval_ns", "eval_duration"),
+    ):
+        value = body.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            scope[key] += value
+
+
+def _rate(tokens: int, nanoseconds: int) -> Optional[float]:
+    return round(tokens / (nanoseconds / 1e9), 1) if tokens and nanoseconds else None
+
+
+def build_turn_metrics(
+    usage: Dict[str, int],
+    total_s: float,
+    outcome: str,
+    retrieval_s: Optional[float] = None,
+    generation_s: Optional[float] = None,
+    hit_count: int = 0,
+    top_score: Optional[float] = None,
+    ungrounded: bool = False,
+    steps: Optional[int] = None,
+) -> Dict[str, Any]:
+    """One assistant turn's measurements; null where nothing was measured."""
+    ms = lambda sec: None if sec is None else int(round(sec * 1000))  # noqa: E731
+    return {
+        "total_ms": ms(total_s),
+        "retrieval_ms": ms(retrieval_s),
+        "generation_ms": ms(generation_s),
+        "load_ms": int(usage["load_ns"] // 1_000_000) if usage.get("calls") else None,
+        "gen_tps": _rate(usage["completion"], usage["eval_ns"]),
+        "prompt_tps": _rate(usage["prompt"], usage["prompt_ns"]),
+        "hits": int(hit_count),
+        "top_score": top_score,
+        "ungrounded": bool(ungrounded),
+        "outcome": outcome,  # ok | no_sources | fallback | agent_input | error
+        "steps": steps,
+        "calls": int(usage.get("calls", 0)),
+    }
+
+
 class OllamaError(RuntimeError):
     """Raised with a Japanese, staff-safe message."""
 
@@ -361,6 +426,8 @@ def call_ollama(
 
     if isinstance(body, dict) and body.get("error"):
         raise OllamaError(f"Ollamaエラー: {body['error']}")
+    if isinstance(body, dict):
+        _record_usage(body)
 
     text = strip_think((body.get("message") or {}).get("content", ""))
     if not text.strip():
@@ -390,6 +457,9 @@ CREATE TABLE IF NOT EXISTS messages (
     citations_json TEXT,
     trace_json TEXT,
     created_at TEXT NOT NULL,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    metrics_json TEXT,
     FOREIGN KEY (session_id) REFERENCES sessions (id) ON DELETE CASCADE
 );
 
@@ -415,6 +485,11 @@ def init_db() -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        # Databases made before token tracking / per-turn metrics lack these columns.
+        have = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+        for column, kind in (("prompt_tokens", "INTEGER"), ("completion_tokens", "INTEGER"), ("metrics_json", "TEXT")):
+            if column not in have:
+                conn.execute(f"ALTER TABLE messages ADD COLUMN {column} {kind}")
 
 
 def create_session(title: str, affected_party: str = "patient") -> str:
@@ -482,6 +557,9 @@ def append_message(
     model_used: Optional[str] = None,
     citations: Optional[List[Dict[str, Any]]] = None,
     trace: Optional[List[Dict[str, Any]]] = None,
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    metrics: Optional[Dict[str, Any]] = None,
 ) -> int:
     stamp = _now()
     citations_json = json.dumps(citations, ensure_ascii=False) if citations else None
@@ -489,7 +567,8 @@ def append_message(
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO messages (session_id, role, content, mode_used, model_used,"
-            " citations_json, trace_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " citations_json, trace_json, created_at, prompt_tokens, completion_tokens, metrics_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 session_id,
                 role,
@@ -499,6 +578,9 @@ def append_message(
                 citations_json,
                 trace_json,
                 stamp,
+                prompt_tokens,
+                completion_tokens,
+                json.dumps(metrics, ensure_ascii=False) if metrics else None,
             ),
         )
         conn.execute(
@@ -507,11 +589,20 @@ def append_message(
         return int(cursor.lastrowid or 0)
 
 
+def _load_metrics(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Metrics are our own JSON object; anything else reads as "not measured"."""
+    try:
+        value = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def get_messages(session_id: str) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, session_id, role, content, mode_used, model_used,"
-            " citations_json, trace_json, created_at FROM messages"
+            " citations_json, trace_json, created_at, prompt_tokens, completion_tokens, metrics_json FROM messages"
             " WHERE session_id = ? ORDER BY id ASC",
             (session_id,),
         ).fetchall()
@@ -521,8 +612,222 @@ def get_messages(session_id: str) -> List[Dict[str, Any]]:
         for key, column in (("citations", "citations_json"), ("trace", "trace_json")):
             raw = item.pop(column, None)
             item[key] = json.loads(raw) if raw else []
+        item["metrics"] = _load_metrics(item.pop("metrics_json", None))
         out.append(item)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Session panel: details and export
+# ---------------------------------------------------------------------------
+JST = timezone(timedelta(hours=9))  # Japan has no daylight saving time
+
+
+def _jst(stamp: str) -> str:
+    try:
+        return datetime.fromisoformat(stamp).astimezone(JST).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return str(stamp or "")
+
+
+def _mode_parts(mode: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """'skill:x' -> (skill_id, None); 'agent:y' -> (None, agent_id); anything else -> (None, None)."""
+    kind, _, ident = str(mode or "").partition(":")
+    if kind == "skill" and ident:
+        return ident, None
+    if kind == "agent" and ident:
+        return None, ident
+    return None, None
+
+
+def _avg(values: List[Optional[float]], digits: Optional[int] = None) -> Optional[float]:
+    nums = [v for v in values if v is not None]
+    if not nums:
+        return None
+    return round(sum(nums) / len(nums), digits) if digits is not None else round(sum(nums) / len(nums))
+
+
+def _performance(assistants: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Per-turn series plus the summary the Performance tab shows. Only turns the model
+    answered (outcome "ok") feed speed and quality averages."""
+    turns = [
+        {
+            "index": i,
+            "id": m["id"],
+            "model": m.get("model_used"),
+            "mode": m.get("mode_used"),
+            "prompt_tokens": m.get("prompt_tokens"),
+            "completion_tokens": m.get("completion_tokens"),
+            "metrics": m.get("metrics"),
+        }
+        for i, m in enumerate(assistants, start=1)
+    ]
+    measured = [t for t in turns if t["metrics"]]
+    answered = [t for t in measured if t["metrics"].get("outcome") == "ok"]
+    count = lambda outcome: len([t for t in measured if t["metrics"].get("outcome") == outcome])  # noqa: E731
+    flagged = lambda group: len([t for t in group if t["metrics"].get("ungrounded")])  # noqa: E731
+    contexts = [
+        int(t["prompt_tokens"]) + int(t["completion_tokens"] or 0)
+        for t in turns
+        if t["prompt_tokens"] is not None
+    ]
+    by_model = []
+    for name in dict.fromkeys(t["model"] for t in answered):
+        group = [t for t in answered if t["model"] == name]
+        by_model.append(
+            {
+                "model": name,
+                "turns": len(group),
+                "avg_total_ms": _avg([t["metrics"].get("total_ms") for t in group]),
+                "avg_gen_tps": _avg([t["metrics"].get("gen_tps") for t in group], 1),
+                "ungrounded_turns": flagged(group),
+            }
+        )
+    summary = {
+        "turns_measured": len(measured),
+        "avg_total_ms": _avg([t["metrics"].get("total_ms") for t in answered]),
+        "max_total_ms": max((t["metrics"].get("total_ms") or 0 for t in answered), default=None),
+        "avg_gen_tps": _avg([t["metrics"].get("gen_tps") for t in answered], 1),
+        "peak_context": max(contexts, default=None),
+        "grounded_rate": (
+            round((len(answered) - flagged(answered)) / len(answered), 2) if answered else None
+        ),
+        "ungrounded_turns": flagged(answered),
+        "no_source_turns": count("no_sources"),
+        "fallback_turns": count("fallback"),
+        "by_model": by_model,
+    }
+    return {"turns": turns, "summary": summary}
+
+
+def session_details(session_id: str) -> Optional[Dict[str, Any]]:
+    """Everything the right-hand panel shows. No message text, so it stays small."""
+    session = get_session(session_id)
+    if not session:
+        return None
+    rows = get_messages(session_id)
+    assistants = [m for m in rows if m["role"] == "assistant"]
+    counted = [m for m in assistants if m.get("prompt_tokens") is not None]
+    tokens: Dict[str, Optional[int]] = {"input": None, "output": None, "total": None}
+    if counted:
+        tokens["input"] = sum(int(m["prompt_tokens"]) for m in counted)
+        tokens["output"] = sum(int(m.get("completion_tokens") or 0) for m in counted)
+        tokens["total"] = tokens["input"] + tokens["output"]
+    last = assistants[-1] if assistants else None
+    last_counted = counted[-1] if counted else None
+    skill_id, agent_id = _mode_parts(last.get("mode_used") if last else None)
+
+    best: Dict[Tuple[Any, Any, Any], Dict[str, Any]] = {}
+    for message in assistants:
+        for cite in message.get("citations") or []:
+            key = (cite.get("volume"), cite.get("page"), cite.get("article_title"))
+            entry = best.get(key)
+            score = cite.get("score")
+            if entry is None:
+                best[key] = {**cite, "count": 1}
+            else:
+                entry["count"] += 1
+                if (score or 0) > (entry.get("score") or 0):
+                    count = entry["count"]
+                    best[key] = {**cite, "count": count}
+    sources = sorted(best.values(), key=lambda c: -(c.get("score") or 0))
+
+    return {
+        "session": session,
+        "messages_total": len(rows),
+        "user_messages": len([m for m in rows if m["role"] == "user"]),
+        "assistant_messages": len(assistants),
+        "provider": "ollama",
+        "model": (last or {}).get("model_used"),
+        "skill_id": skill_id,
+        "agent_id": agent_id,
+        "context_limit": clamp_num_ctx(NUM_CTX),
+        "context_used": (
+            int(last_counted["prompt_tokens"]) + int(last_counted.get("completion_tokens") or 0)
+            if last_counted
+            else None
+        ),
+        "tokens": tokens,
+        "network": "local",
+        "sources": sources,
+        **_performance(assistants),
+        "messages": [
+            {
+                "id": m["id"],
+                "role": m["role"],
+                "created_at": m["created_at"],
+                "model_used": m.get("model_used"),
+                "mode_used": m.get("mode_used"),
+                "prompt_tokens": m.get("prompt_tokens"),
+                "completion_tokens": m.get("completion_tokens"),
+            }
+            for m in rows
+        ],
+    }
+
+
+def session_export_json(session_id: str) -> Optional[Dict[str, Any]]:
+    details = session_details(session_id)
+    if details is None:
+        return None
+    return {
+        "app": "JJDA Assist",
+        "format": 1,
+        "exported_at": datetime.now(JST).isoformat(timespec="seconds"),
+        "network": "local only: no web access was used",
+        "session": details["session"],
+        "model": details["model"],
+        "skill_id": details["skill_id"],
+        "agent_id": details["agent_id"],
+        "tokens": details["tokens"],
+        "context_limit": details["context_limit"],
+        "messages": get_messages(session_id),
+    }
+
+
+def session_export_markdown(session_id: str) -> Optional[str]:
+    data = session_export_json(session_id)
+    if data is None:
+        return None
+    session = data["session"]
+    tokens = data["tokens"]
+    token_text = (
+        f"{tokens['input']:,} in / {tokens['output']:,} out" if tokens["total"] is not None else "not recorded"
+    )
+    lines = [
+        f"# {session['title']}",
+        "",
+        f"- Exported from: JJDA Assist (local), {_jst(data['exported_at'])} JST",
+        f"- Session: {session['id']}",
+        f"- Affected party: {session['affected_party']}",
+        f"- Model: {data['model'] or 'unknown'}",
+        f"- Tokens: {token_text}",
+        "- Network: local only (no web access was used)",
+        "",
+        "> Contains the conversation text. Check it has no personal information before you share it.",
+        "",
+    ]
+    for number, message in enumerate(data["messages"], start=1):
+        role = "User" if message["role"] == "user" else "Assistant"
+        meta = [f"{_jst(message['created_at'])} JST"]
+        if message["role"] != "user":
+            if message.get("model_used"):
+                meta.append(str(message["model_used"]))
+            if message.get("mode_used") and message["mode_used"] != "chat":
+                meta.append(str(message["mode_used"]))
+        lines += [f"## {number}. {role} · " + " · ".join(meta), "", str(message["content"]).strip(), ""]
+        cites = message.get("citations") or []
+        if cites:
+            lines.append("Sources:")
+            for cite in cites:
+                score = cite.get("score")
+                lines.append(
+                    f"- Vol.{cite.get('volume')} No.{cite.get('issue')} p.{cite.get('page')} "
+                    f"「{cite.get('article_title') or ''}」"
+                    + (f" (score {score:.2f})" if isinstance(score, (int, float)) else "")
+                )
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def session_has_first_turn(session_id: str) -> bool:

@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Alert, AlertDialog, Button, Description, Form, Label, ListBox } from "@heroui/react";
 import { Plus } from "@phosphor-icons/react";
 import { t, type Lang } from "../i18n";
+import { Scroll } from "./Scroll";
 
 type Entry = { id: string; name: string };
 
@@ -69,7 +70,7 @@ export function StudioPage(p: Props) {
         )}
       </section>
 
-      <main className="min-w-0 flex-1 overflow-y-auto px-10 py-8">
+      <Scroll as="main" wrapperClassName="min-w-0 flex-1" className="px-10 py-8">
         {hasForm ? (
           <Form
             className="mx-auto flex max-w-[800px] flex-col gap-6"
@@ -115,7 +116,7 @@ export function StudioPage(p: Props) {
         ) : (
           <p className="mt-10 text-center text-[14px] text-[var(--muted)]">{t(p.lang, "selectItem")}</p>
         )}
-      </main>
+      </Scroll>
 
       <AlertDialog.Backdrop isOpen={confirming} onOpenChange={setConfirming}>
         <AlertDialog.Container>

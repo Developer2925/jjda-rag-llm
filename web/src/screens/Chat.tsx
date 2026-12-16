@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Chip, Skeleton, Spinner, Surface } from "@heroui/react";
-import { FilePdf, Sparkle } from "@phosphor-icons/react";
+import { FilePdf, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import ReactMarkdown from "react-markdown";
 import { Composer } from "../components/Composer";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
 import type { Citation } from "../api";
 import type { ChatState } from "../useChat";
+import { Scroll } from "../components/Scroll";
+import { SessionPanel } from "../components/SessionPanel";
 
 type Props = {
   lang: Lang;
@@ -15,6 +17,8 @@ type Props = {
   skillName: string | null;
   onSend: (text: string) => void;
   onOpenLibrary: () => void;
+  panelOpen: boolean;
+  onPanel: (open: boolean) => void;
 };
 
 function chipLabel(c: Citation) {
@@ -31,7 +35,7 @@ function useElapsed(startedAt: number | null) {
   return startedAt === null ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
 }
 
-export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary }: Props) {
+export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, panelOpen, onPanel }: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -49,18 +53,33 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary }: Pr
   };
 
   return (
+    <div className="flex h-full min-w-0 flex-1">
     <main className="flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
       <header className="flex items-center justify-between gap-4 px-6 py-4">
         <h1 className="truncate text-[17px] font-semibold">{title}</h1>
-        {skillName ? (
-          <Chip variant="secondary">
-            <Sparkle size={14} />
-            <Chip.Label>{skillName}</Chip.Label>
-          </Chip>
-        ) : null}
+        <div className="flex items-center gap-2">
+          {skillName ? (
+            <Chip variant="secondary">
+              <Sparkle size={14} />
+              <Chip.Label>{skillName}</Chip.Label>
+            </Chip>
+          ) : null}
+          {!panelOpen && chat.sessionId ? (
+            <Button
+              isIconOnly
+              size="sm"
+              variant="ghost"
+              className="hidden lg:inline-flex"
+              aria-label={t(lang, "panelOpen")}
+              onPress={() => onPanel(true)}
+            >
+              <SidebarSimple size={18} />
+            </Button>
+          ) : null}
+        </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-6">
+      <Scroll wrapperClassName="min-h-0 flex-1" className="px-6">
         <div className="mx-auto flex w-full max-w-[720px] flex-col gap-8 pb-6 pt-2">
           {chat.messages.map((m, index) =>
             m.role === "user" ? (
@@ -158,7 +177,7 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary }: Pr
           ) : null}
           <div ref={endRef} />
         </div>
-      </div>
+      </Scroll>
 
       <div className="px-6 pb-4 pt-2">
         <div className="mx-auto w-full max-w-[720px]">
@@ -174,5 +193,14 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary }: Pr
         onOpenLibrary={onOpenLibrary}
       />
     </main>
+    {panelOpen && chat.sessionId ? (
+      <SessionPanel
+        lang={lang}
+        sessionId={chat.sessionId}
+        version={`${chat.messages.length}:${chat.busy ? 1 : 0}`}
+        onClose={() => onPanel(false)}
+      />
+    ) : null}
+    </div>
   );
 }

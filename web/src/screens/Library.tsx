@@ -13,6 +13,7 @@ import {
 import { Check, FilePdf, Trash, UploadSimple } from "@phosphor-icons/react";
 import { ApiError, deleteVolume, getLibrary, upload, type Volume } from "../api";
 import { fmt, t, type Lang, type StringKey } from "../i18n";
+import { Scroll } from "../components/Scroll";
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const STEPS: StringKey[] = ["stepSaved", "stepOcr", "stepChunk", "stepEmbed", "stepIndexed"];
@@ -172,7 +173,7 @@ export function Library({ lang, onChanged }: Props) {
         if (!busy && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
       }}
     >
-    <main className="flex-1 overflow-y-auto bg-[var(--background)] px-6 py-12">
+    <Scroll as="main" wrapperClassName="flex-1 bg-[var(--background)]" className="px-6 py-12">
       <div className="mx-auto w-full max-w-[800px]">
         <h1 className="font-serif text-[36px] font-medium leading-[1.1] tracking-[-0.01em]">
           {t(lang, "libraryTitle")}
@@ -350,7 +351,7 @@ export function Library({ lang, onChanged }: Props) {
           </AlertDialog.Dialog>
         </AlertDialog.Container>
       </AlertDialog.Backdrop>
-    </main>
+    </Scroll>
 
     <div
       aria-hidden="true"

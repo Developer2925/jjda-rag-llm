@@ -22,9 +22,11 @@ import {
 import { t, type Lang } from "./i18n";
 import { formatRoute, parseRoute, type Route } from "./route";
 import { useChat } from "./useChat";
+import { Scroll } from "./components/Scroll";
 
 const THEME_KEY = "jjda.theme";
 const LANG_KEY = "jjda.lang";
+const PANEL_KEY = "jjda.panel";
 const DEFAULT_MODELS = ["qwen3:8b", "qwen2.5:7b"];
 
 function readTheme(): ThemeMode {
@@ -42,6 +44,7 @@ export default function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
   const view = route.view;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(() => localStorage.getItem(PANEL_KEY) !== "closed");
   const [status, setStatus] = useState<Status | null>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -70,6 +73,10 @@ export default function App() {
       (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
     document.documentElement.classList.toggle("dark", dark);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem(PANEL_KEY, panelOpen ? "open" : "closed");
+  }, [panelOpen]);
 
   useEffect(() => {
     localStorage.setItem(LANG_KEY, lang);
@@ -185,9 +192,19 @@ export default function App() {
           </Button>
         </header>
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <Scroll wrapperClassName="min-h-0 flex-1" className="flex flex-col">
           {view === "settings" ? (
-            <Settings lang={lang} theme={theme} onLang={setLang} onTheme={setTheme} />
+            <Settings
+              lang={lang}
+              theme={theme}
+              onLang={setLang}
+              onTheme={setTheme}
+              status={status}
+              chatCount={sessions.length}
+              panelOpen={panelOpen}
+              onPanel={setPanelOpen}
+              onOpenLibrary={() => go("library")}
+            />
           ) : view === "library" ? (
             <Library lang={lang} onChanged={() => void reloadStatus()} />
           ) : view === "skills" ? (
@@ -202,6 +219,8 @@ export default function App() {
               skillName={skillName}
               onSend={(text) => void chat.send(text, chat.state.skillId, chat.state.model)}
               onOpenLibrary={() => go("library")}
+              panelOpen={panelOpen}
+              onPanel={setPanelOpen}
             />
           ) : (
             <Home
@@ -214,7 +233,7 @@ export default function App() {
               onOpenLibrary={() => go("library")}
             />
           )}
-        </div>
+        </Scroll>
       </div>
 
       <Drawer.Backdrop isOpen={menuOpen} onOpenChange={setMenuOpen}>

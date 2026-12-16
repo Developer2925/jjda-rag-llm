@@ -90,8 +90,10 @@ class FakeMDB:
         self.ollama_calls = getattr(self, "ollama_calls", 0) + 1
         return "1. インシデント分類\n- 回答"
 
+    notice = ""
+
     def grounding_notice(self, answer, passages):
-        return ""
+        return self.notice
 
     def get_system_status(self):
         return {"free_gb": 80.0, "ram_used_gb": 9.0, "ram_total_gb": 16.0}
@@ -102,6 +104,39 @@ class FakeMDB:
     def session_has_first_turn(self, session_id):
         return True
 
+    # session panel
+    MISSING = "00000000-0000-4000-8000-000000000000"
+    NUM_CTX = 8192
+
+    def init_db(self):
+        self.db_ready = True
+
+    def clamp_num_ctx(self, value):
+        return 8192
+
+    def begin_usage(self):
+        self.usage = {"prompt": 700, "completion": 30, "load_ns": 0, "prompt_ns": 0, "eval_ns": 0, "calls": 1}
+        return self.usage
+
+    def build_turn_metrics(self, usage, total_s, outcome, **kw):
+        self.metrics_args = {"outcome": outcome, "total_s": total_s, **kw}
+        return {"outcome": outcome, "hits": kw.get("hit_count", 0)}
+
+    def session_details(self, session_id):
+        if session_id == self.MISSING:
+            return None
+        return {"session": {"id": session_id, "title": "Fall"}, "messages_total": 2, "sources": [], "messages": []}
+
+    def session_export_json(self, session_id):
+        if session_id == self.MISSING:
+            return None
+        return {"app": "JJDA Assist", "session": {"id": session_id}, "messages": []}
+
+    def session_export_markdown(self, session_id):
+        if session_id == self.MISSING:
+            return None
+        return "# Fall\n\n## 1. User\n\n転倒しました\n"
+
     DEFAULT_MODEL = "qwen3:8b"
     MODEL_CHOICES = ["qwen3:8b", "qwen2.5:7b"]
 
@@ -109,6 +144,9 @@ class FakeMDB:
 class FakeRAG:
     empty = False
     ocr_blocked = False
+
+    def ocr_enabled(self):
+        return False
 
     def hybrid_search(self, query, top_k=5, affected_party_filter="all", recency_boost=0.0):
         if self.empty:
@@ -569,6 +607,99 @@ def _():
     for bad in ("abc", "..%2f..", "B4A2C702-7674-4B41-A4F9-79FE1FB911E4", sid + "0", "sess_1"):
         r = client.get(f"/api/sessions/{bad}/messages")
         assert r.status_code in (400, 404), (bad, r.status_code)
+
+
+SID = "b4a2c702-7674-4b41-a4f9-79fe1fb911e4"
+
+
+@check("w. GET details returns the panel data; unknown session 404; bad id 400")
+def _():
+    server, client = fresh_client()
+    r = client.get(f"/api/sessions/{SID}/details")
+    assert r.status_code == 200 and r.json()["session"]["id"] == SID, (r.status_code, r.text)
+    assert client.get(f"/api/sessions/{server.mdb.MISSING}/details").status_code == 404
+    assert client.get("/api/sessions/not-a-uuid/details").status_code == 400
+    assert client.get("/api/sessions/..%2Fetc/details").status_code in (400, 404)
+
+
+@check("x. GET export: markdown and JSON download with safe headers; bad format and bad id refused")
+def _():
+    server, client = fresh_client()
+    r = client.get(f"/api/sessions/{SID}/export?format=md")
+    assert r.status_code == 200, r.status_code
+    assert r.headers["content-type"].startswith("text/markdown"), r.headers["content-type"]
+    assert r.headers["content-disposition"] == 'attachment; filename="jjda-session-b4a2c702.md"', r.headers
+    assert "転倒しました" in r.text
+    r = client.get(f"/api/sessions/{SID}/export?format=json")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json"), r.headers
+    assert r.headers["content-disposition"] == 'attachment; filename="jjda-session-b4a2c702.json"', r.headers
+    assert r.json()["app"] == "JJDA Assist"
+    r = client.get(f"/api/sessions/{SID}/export")  # default is markdown
+    assert r.status_code == 200 and r.headers["content-disposition"].endswith('.md"'), r.headers
+    for bad in ("pdf", "md%0d%0aX-Evil:1", "../x", "JSON"):
+        assert client.get(f"/api/sessions/{SID}/export?format={bad}").status_code == 400, bad
+    assert client.get("/api/sessions/nope/export").status_code == 400
+    assert client.get(f"/api/sessions/{server.mdb.MISSING}/export").status_code == 404
+    assert client.post(f"/api/sessions/{SID}/export", headers=ORIGIN).status_code in (404, 405)
+
+
+@check("y. A chat turn stores the token counts of its own usage scope on the assistant message")
+def _():
+    server, client = fresh_client()
+    seen = {}
+    real = server.mdb.append_message
+
+    def spy(session_id, role, content, **kw):
+        seen[role] = kw
+        return real(session_id, role, content, **kw)
+
+    server.mdb.append_message = spy
+    r = client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b"}, headers=ORIGIN)
+    assert r.status_code == 200, r.status_code
+    a = seen["assistant"]
+    assert (a.get("prompt_tokens"), a.get("completion_tokens")) == (700, 30), a
+    assert "prompt_tokens" not in seen["user"], seen["user"]
+
+
+@check("y2. Each assistant turn stores metrics: outcome, timings, hits, top score, grounded flag")
+def _():
+    server, client = fresh_client()
+    seen = []
+    real = server.mdb.append_message
+
+    def spy(session_id, role, content, **kw):
+        if role == "assistant":
+            seen.append(kw.get("metrics"))
+        return real(session_id, role, content, **kw)
+
+    server.mdb.append_message = spy
+    client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b"}, headers=ORIGIN)
+    args = server.mdb.metrics_args
+    assert seen[-1] == {"outcome": "ok", "hits": 1}, seen
+    assert args["hit_count"] == 1 and args["top_score"] == 0.82 and args["ungrounded"] is False, args
+    assert args["retrieval_s"] >= 0 and args["generation_s"] >= 0 and args["total_s"] >= args["generation_s"], args
+    server.mdb.notice = "\n---\n要確認"  # the answer check flags something
+    client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b"}, headers=ORIGIN)
+    assert server.mdb.metrics_args["ungrounded"] is True, server.mdb.metrics_args
+    server.mdb.notice = ""
+    server.rag.empty = True
+    try:
+        client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b"}, headers=ORIGIN)
+    finally:
+        server.rag.empty = False
+    args = server.mdb.metrics_args
+    assert args["outcome"] == "no_sources" and args.get("hit_count", 0) == 0 and args.get("generation_s") is None, args
+    assert seen[-1] is not None, seen
+
+
+@check("z. /api/status reports the context limit; startup creates the DB schema")
+def _():
+    server, client = fresh_client()
+    with TestClient(server.app, base_url="http://127.0.0.1:8600") as live:  # runs startup handlers
+        status = live.get("/api/status").json()
+        assert status["context_limit"] == 8192
+        assert status["ocr_enabled"] is False, status  # settings screen shows the OCR switch, read-only
+    assert getattr(server.mdb, "db_ready", False), "server must call mdb.init_db() at startup"
 
 
 def main():

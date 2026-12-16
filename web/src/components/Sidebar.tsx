@@ -3,6 +3,7 @@ import { AlertDialog, Button, Dropdown, Label } from "@heroui/react";
 import { Book, DotsThree, GearSix, Plus, Robot, Sparkle } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
 import type { Session, Status } from "../api";
+import { Scroll } from "./Scroll";
 
 export type View = "chat" | "skills" | "agents" | "library" | "settings";
 export type ThemeMode = "system" | "light" | "dark";
@@ -60,7 +61,7 @@ export function Sidebar({
       </Button>
 
       <p className="mt-5 px-2 text-[13px] text-[var(--muted)]">{t(lang, "recent")}</p>
-      <div className="mt-1 flex min-h-0 flex-col gap-0.5 overflow-y-auto">
+      <Scroll wrapperClassName="mt-1 min-h-0" className="flex flex-col gap-0.5">
         {sessions.length === 0 ? (
           <p className="px-2 py-1.5 text-[13px] text-[var(--muted)]">{t(lang, "noChats")}</p>
         ) : (
@@ -94,7 +95,7 @@ export function Sidebar({
             </div>
           ))
         )}
-      </div>
+      </Scroll>
 
       <p className="mt-5 px-2 text-[13px] text-[var(--muted)]">{t(lang, "workspace")}</p>
       <div className="mt-1 flex flex-col gap-0.5">

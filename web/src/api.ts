@@ -8,7 +8,7 @@ export type SystemStatus = {
   [key: string]: unknown;
 };
 
-export type Status = { system: SystemStatus; models: string[]; count: number };
+export type Status = { system: SystemStatus; models: string[]; count: number; context_limit?: number; ocr_enabled?: boolean };
 
 export type Skill = {
   skill_id: string;
@@ -41,6 +41,79 @@ export type Citation = {
 };
 
 export type Session = { id: string; title: string; affected_party: string; updated_at?: string };
+export type TurnMetrics = {
+  total_ms: number | null;
+  retrieval_ms: number | null;
+  generation_ms: number | null;
+  load_ms: number | null;
+  gen_tps: number | null;
+  prompt_tps: number | null;
+  hits: number;
+  top_score: number | null;
+  ungrounded: boolean;
+  outcome: "ok" | "no_sources" | "fallback" | "agent_input" | "error";
+  steps: number | null;
+  calls: number;
+};
+
+export type Turn = {
+  index: number;
+  id: number;
+  model: string | null;
+  mode: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  metrics: TurnMetrics | null;
+};
+
+export type ModelRow = {
+  model: string | null;
+  turns: number;
+  avg_total_ms: number | null;
+  avg_gen_tps: number | null;
+  ungrounded_turns: number;
+};
+
+export type PerfSummary = {
+  turns_measured: number;
+  avg_total_ms: number | null;
+  max_total_ms: number | null;
+  avg_gen_tps: number | null;
+  peak_context: number | null;
+  grounded_rate: number | null;
+  ungrounded_turns: number;
+  no_source_turns: number;
+  fallback_turns: number;
+  by_model: ModelRow[];
+};
+
+export type SessionDetails = {
+  session: Session & { created_at?: string };
+  messages_total: number;
+  user_messages: number;
+  assistant_messages: number;
+  provider: string;
+  model: string | null;
+  skill_id: string | null;
+  agent_id: string | null;
+  context_limit: number;
+  context_used: number | null;
+  tokens: { input: number | null; output: number | null; total: number | null };
+  network: string;
+  sources: (Citation & { count: number })[];
+  turns: Turn[];
+  summary: PerfSummary;
+  messages: {
+    id: number;
+    role: "user" | "assistant";
+    created_at: string;
+    model_used: string | null;
+    mode_used: string | null;
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
+  }[];
+};
+
 export type Message = {
   id?: number;
   role: "user" | "assistant";
@@ -94,6 +167,11 @@ export const listSessions = async () =>
   (await request<{ sessions: Session[] }>("GET", "/api/sessions")).sessions ?? [];
 export const getMessages = async (id: string) =>
   (await request<{ messages: Message[] }>("GET", `/api/sessions/${id}/messages`)).messages ?? [];
+export const getSessionDetails = (id: string) =>
+  request<SessionDetails>("GET", `/api/sessions/${id}/details`);
+export type ExportFormat = "md" | "json";
+export const exportUrl = (id: string, format: ExportFormat) =>
+  `/api/sessions/${id}/export?format=${format}`;
 export const deleteSession = (id: string) => request<{ ok: boolean }>("DELETE", `/api/sessions/${id}`);
 export const getLibrary = () =>
   request<{ volumes: Volume[]; chunks: number }>("GET", "/api/library");

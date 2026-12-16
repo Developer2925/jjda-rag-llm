@@ -9,11 +9,13 @@ gets 409. Security boundary lives in SecurityMiddleware: Host allowlist
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 import logging
 import os
 import re
 import secrets
 import threading
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -184,7 +186,15 @@ async def api_status(request: Request):
     except Exception:  # noqa: BLE001
         LOG.exception("status failed")
         return _bad("status_unavailable", 500)
-    return JSONResponse({"system": system, "models": models, "count": count})
+    return JSONResponse(
+        {
+            "system": system,
+            "models": models,
+            "count": count,
+            "context_limit": mdb.clamp_num_ctx(mdb.NUM_CTX),
+            "ocr_enabled": rag.ocr_enabled(),
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +251,49 @@ async def session_item(request: Request):
             return _bad("bad_party")
         await run_in_threadpool(mdb.set_session_party, session_id, party)
     return JSONResponse({"ok": True})
+
+
+async def session_details(request: Request):
+    session_id = request.path_params["session_id"]
+    if not _valid_session_id(session_id):
+        return _bad("bad_id")
+    try:
+        details = await run_in_threadpool(mdb.session_details, session_id)
+    except Exception:  # noqa: BLE001
+        LOG.exception("session_details failed")
+        return _bad("details_unavailable", 500)
+    if details is None:
+        return _bad("not_found", 404)
+    return JSONResponse(details)
+
+
+EXPORT_FORMATS = {
+    "md": ("text/markdown; charset=utf-8", "session_export_markdown"),
+    "json": ("application/json; charset=utf-8", "session_export_json"),
+}
+
+
+async def session_export(request: Request):
+    session_id = request.path_params["session_id"]
+    if not _valid_session_id(session_id):
+        return _bad("bad_id")
+    fmt = request.query_params.get("format", "md")
+    if fmt not in EXPORT_FORMATS:  # allowlist: the value ends up in a response header
+        return _bad("bad_format")
+    media_type, builder = EXPORT_FORMATS[fmt]
+    try:
+        data = await run_in_threadpool(getattr(mdb, builder), session_id)
+    except Exception:  # noqa: BLE001
+        LOG.exception("session_export failed")
+        return _bad("export_failed", 500)
+    if data is None:
+        return _bad("not_found", 404)
+    body = data if fmt == "md" else json.dumps(data, ensure_ascii=False, indent=2)
+    return Response(
+        body.encode("utf-8"),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="jjda-session-{session_id[:8]}.{fmt}"'},
+    )
 
 
 async def session_messages(request: Request):
@@ -323,6 +376,12 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
     skill_id = data.get("skill_id") or None
     agent_id = data.get("agent_id") or None
     session_id = data.get("session_id") or None
+    usage = mdb.begin_usage()  # token counts of this turn, filled by call_ollama in worker threads
+    started = time.perf_counter()
+    outcome = "ok"
+    retrieval_s: Optional[float] = None
+    generation_s: Optional[float] = None
+    ungrounded = False
 
     if model not in mdb.MODEL_CHOICES:
         model = mdb.DEFAULT_MODEL
@@ -346,6 +405,7 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
         mode_used = f"agent:{agent['agent_id']}"
         yield _sse("status", {"stage": "agent", "detail": agent["agent_id"]})
         iterator = studio.run_agent(agent, history, model, should_cancel=lambda: False)
+        agent_started = time.perf_counter()
         async for event in _async_events(iterator):
             state = event.get("status")
             if state == "progress":
@@ -355,15 +415,19 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
                 questions = event.get("questions", [])
                 answer = "追加情報が必要です。\n\n" + "\n".join(f"- {q}" for q in questions)
                 yield _sse("status", {"stage": "needs_user_input", "questions": questions})
+                outcome = "agent_input"
             elif state == "error":
                 yield _sse("error", {"code": "agent_failed"})
                 trace = event.get("trace", [])
+                outcome = "error"
             elif state == "cancelled":
                 answer = "エージェント実行を中止しました。"
+                outcome = "error"
             elif state == "done":
                 answer = event.get("answer", "")
                 citations = event.get("citations", []) or []
                 trace = event.get("trace", []) or []
+        generation_s = time.perf_counter() - agent_started
         yield _sse("citations", {"citations": citations})
         yield _sse("answer", {"text": answer})
     else:
@@ -379,6 +443,7 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
 
         party = (skill or {}).get("affected_party_filter", "all")
         boost = float((skill or {}).get("recency_boost", 0.0) or 0.0)
+        retrieval_started = time.perf_counter()
         try:
             hits = await run_in_threadpool(
                 rag.hybrid_search,
@@ -390,6 +455,7 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
         except Exception:  # noqa: BLE001
             LOG.exception("retrieval failed")
             hits = []
+        retrieval_s = time.perf_counter() - retrieval_started
         citations = _citations_from_hits(hits)
         yield _sse("citations", {"citations": citations})
 
@@ -399,11 +465,15 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
             await run_in_threadpool(
                 mdb.append_message, session_id, "assistant", NO_SOURCES_ANSWER,
                 mode_used=mode_used, model_used=model, citations=[], trace=[],
+                metrics=mdb.build_turn_metrics(
+                    usage, time.perf_counter() - started, "no_sources", retrieval_s=retrieval_s
+                ),
             )
             yield _sse("done", {"session_id": session_id})
             return
 
         yield _sse("status", {"stage": "generating"})
+        generation_started = time.perf_counter()
         try:
             prompt = await run_in_threadpool(
                 mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1
@@ -411,15 +481,20 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
             answer = await run_in_threadpool(
                 mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
             )
-            answer += await run_in_threadpool(mdb.grounding_notice, answer, hits)
+            notice = await run_in_threadpool(mdb.grounding_notice, answer, hits)
+            ungrounded = bool(notice)
+            answer += notice
         except mdb.OllamaError:
             LOG.exception("ollama failed")
             answer = _fallback_answer(hits)
+            outcome = "fallback"
             yield _sse("error", {"code": "model_unavailable"})
         except Exception:  # noqa: BLE001
             LOG.exception("generation failed")
             answer = _fallback_answer(hits)
+            outcome = "fallback"
             yield _sse("error", {"code": "generation_failed"})
+        generation_s = time.perf_counter() - generation_started
         yield _sse("answer", {"text": answer})
 
     await run_in_threadpool(
@@ -431,6 +506,19 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
         model_used=model,
         citations=citations,
         trace=trace,
+        prompt_tokens=usage["prompt"] or None,
+        completion_tokens=usage["completion"] or None,
+        metrics=mdb.build_turn_metrics(
+            usage,
+            time.perf_counter() - started,
+            outcome,
+            retrieval_s=retrieval_s,
+            generation_s=generation_s,
+            hit_count=len(citations),
+            top_score=max((c.get("score") or 0 for c in citations), default=None) if citations else None,
+            ungrounded=ungrounded,
+            steps=len(trace) if agent else None,
+        ),
     )
     yield _sse("done", {"session_id": session_id})
 
@@ -662,6 +750,8 @@ routes = [
     Route("/api/sessions", sessions_collection, methods=["GET", "POST"]),
     Route("/api/sessions/{session_id}", session_item, methods=["PATCH", "DELETE"]),
     Route("/api/sessions/{session_id}/messages", session_messages, methods=["GET"]),
+    Route("/api/sessions/{session_id}/details", session_details, methods=["GET"]),
+    Route("/api/sessions/{session_id}/export", session_export, methods=["GET"]),
     Route("/api/chat", api_chat, methods=["POST"]),
     Route("/api/skills", skills_collection, methods=["GET", "POST"]),
     Route("/api/skills/{item_id}", skills_item, methods=["GET", "PUT", "DELETE"]),
@@ -685,7 +775,14 @@ async def not_built(request: Request):
     )
 
 
+@asynccontextmanager
+async def lifespan(_app):
+    mdb.init_db()  # creates or migrates the SQLite schema (was Streamlit-only)
+    yield
+
+
 app = Starlette(
+    lifespan=lifespan,
     routes=routes
     + [
         Route("/api/{rest:path}", api_not_found, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),

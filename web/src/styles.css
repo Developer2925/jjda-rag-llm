@@ -176,3 +176,24 @@ body {
 .textarea.field-bare,
 .textarea.field-bare:hover,
 .textarea.field-bare:focus { background-color: transparent; }
+
+/* Scrollbars: the browser's own are hidden everywhere; <Scroll> draws a thin custom thumb
+   (decision log 15). Text areas keep a thin native bar because they scroll on their own. */
+* {
+  scrollbar-width: none;
+}
+*::-webkit-scrollbar {
+  display: none;
+}
+textarea {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--muted) 55%, transparent) transparent;
+}
+textarea::-webkit-scrollbar {
+  display: block;
+  width: 6px;
+}
+textarea::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--muted) 55%, transparent);
+}
