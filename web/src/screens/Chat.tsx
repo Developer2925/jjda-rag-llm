@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Button, Chip, Popover, Skeleton, Spinner } from "@heroui/react";
+import { Alert, Button, Chip, Popover, Skeleton, Spinner, toast } from "@heroui/react";
 import { FilePdf, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
-import ReactMarkdown from "react-markdown";
 import { Composer } from "../components/Composer";
 import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
@@ -13,6 +12,8 @@ import type { ChatState } from "../useChat";
 import { Scroll } from "../components/Scroll";
 import { SessionPanel } from "../components/SessionPanel";
 import { AnswerActions, UserMessage } from "../components/MessageBubble";
+import { Answer } from "../components/Answer";
+import { useAttachments } from "../useAttachments";
 
 type Props = {
   lang: Lang;
@@ -70,6 +71,11 @@ export function Chat({
   const [active, setActive] = useState<Citation | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const elapsed = useElapsed(chat.startedAt);
+  const files = useAttachments(chat.sessionId);
+  const addFile = async (file: File) => {
+    const code = await files.add(file);
+    if (code) toast(t(lang, `attachErr_${code}` as "attachErr_fail") ?? t(lang, "attachErr_fail"), { timeout: 6000 });
+  };
   const lastUser = chat.messages.map((m) => m.role).lastIndexOf("user");
 
   useEffect(() => {
@@ -135,7 +141,7 @@ export function Chat({
         </div>
       </header>
 
-      <Scroll wrapperClassName="min-h-0 flex-1" className="px-6">
+      <Scroll wrapperClassName="min-h-0 flex-1" className="px-6" toBottomLabel={t(lang, "toBottom")}>
         <div className="mx-auto flex w-full max-w-[720px] flex-col gap-8 pb-6 pt-2">
           {chat.messages.map((m, index) =>
             m.role === "user" ? (
@@ -153,30 +159,26 @@ export function Chat({
                   <Sparkle size={16} className="text-[var(--accent)]" />
                   {t(lang, "assistant")}
                 </div>
-                <div className="answer">
-                  {/* Model output is untrusted (PDF text can steer it): no links, no images. */}
-                  <ReactMarkdown disallowedElements={["a", "img"]} unwrapDisallowed>
-                    {m.content}
-                  </ReactMarkdown>
-                </div>
-                {m.citations?.length ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[12px] text-[var(--muted)]">{t(lang, "sources")}</span>
-                    {m.citations.map((c, i) => (
-                      <Button
-                        key={i}
-                        size="sm"
-                        variant="outline"
-                        className="rounded-xl"
-                        onPress={() => setActive(c)}
-                      >
-                        <FilePdf size={16} />
-                        {chipLabel(c)}
-                      </Button>
-                    ))}
-                  </div>
-                ) : null}
-                <AnswerActions lang={lang} text={m.content} />
+                <Answer text={m.content} typing={m.typing}>
+                  {m.citations?.length ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] text-[var(--muted)]">{t(lang, "sources")}</span>
+                      {m.citations.map((c, i) => (
+                        <Button
+                          key={i}
+                          size="sm"
+                          variant="outline"
+                          className="rounded-xl"
+                          onPress={() => setActive(c)}
+                        >
+                          <FilePdf size={16} />
+                          {chipLabel(c)}
+                        </Button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <AnswerActions lang={lang} text={m.content} />
+                </Answer>
               </section>
             ),
           )}
@@ -269,6 +271,18 @@ export function Chat({
             models={models}
             model={chat.model}
             onModel={onModel}
+            attach={
+              chat.sessionId
+                ? {
+                    items: files.items,
+                    max: files.max,
+                    reading: files.reading,
+                    disabled: chat.busy,
+                    onAdd: (file) => void addFile(file),
+                    onRemove: (id) => void files.remove(id),
+                  }
+                : undefined
+            }
             leading={
               chat.sessionId ? (
                 <ContextRing

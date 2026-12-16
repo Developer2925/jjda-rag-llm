@@ -244,6 +244,7 @@ export function useChat(onSessionsChanged: () => void) {
                     role: "assistant",
                     content: String(data.text ?? ""),
                     citations,
+                    typing: true,
                   },
                 ],
               }));

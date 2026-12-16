@@ -533,8 +533,13 @@ def ensure_yomitoku_offline_stub() -> None:
                     continue
 
 
-def ocr_pdf(pdf_path: Path) -> List[Dict[str, Any]]:
-    """yomitoku page by page. mps first, cpu fallback. Keeps page numbers."""
+def ocr_pdf(pdf_path: Path, out_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """yomitoku page by page. mps first, cpu fallback. Keeps page numbers.
+
+    `out_dir` keeps the per-page markdown files somewhere else than the shared MD_DIR
+    (chat attachments use a throwaway folder).
+    """
+    md_dir = Path(out_dir) if out_dir else MD_DIR
     ensure_yomitoku_offline_stub()
     from yomitoku import DocumentAnalyzer
     from yomitoku.data.functions import load_pdf
@@ -549,7 +554,7 @@ def ocr_pdf(pdf_path: Path) -> List[Dict[str, Any]]:
         analyzer = DocumentAnalyzer(configs={}, device="cpu", visualize=False)
         device_used = "cpu"
 
-    MD_DIR.mkdir(parents=True, exist_ok=True)
+    md_dir.mkdir(parents=True, exist_ok=True)
     from yomitoku.export import export_markdown
 
     results: List[Dict[str, Any]] = []
@@ -564,12 +569,12 @@ def ocr_pdf(pdf_path: Path) -> List[Dict[str, Any]]:
                 analyzed, _ocr, _layout = analyzer(pages[page_index])
             else:
                 raise
-        out_path = MD_DIR / f"{pdf_path.stem}_p{page_no:04d}.md"
+        out_path = md_dir / f"{pdf_path.stem}_p{page_no:04d}.md"
         markdown = export_markdown(
             analyzed,
             str(out_path),
             export_figure=False,
-            figure_dir=str(MD_DIR / "figures"),
+            figure_dir=str(md_dir / "figures"),
         )
         results.append(
             {"page": page_no, "markdown": str(markdown or ""), "device": device_used}

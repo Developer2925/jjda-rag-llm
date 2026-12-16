@@ -116,6 +116,14 @@ class FakeMDB:
             "language_chat": self.chat_lang.get(session_id, "auto"),
         }
 
+    attach_docs = []
+
+    def get_attachment_docs(self, session_id):
+        return self.attach_docs
+
+    def select_attachment_chunks(self, docs, query):
+        return [{"name": "f.pdf", "method": "text", "page": 1, "text": "添付の本文"}]
+
     def get_session_instructions(self, session_id):
         return self.chat_text.get(session_id, "")
 
@@ -146,8 +154,9 @@ class FakeMDB:
         self.chat_text[session_id] = text.strip()
         return self.chat_text[session_id]
 
-    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None):
+    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None, attachments=None):
         self.prompt_summary = summary
+        self.prompt_attachments = attachments
         self.prompt_instructions = instructions
         return [{"role": "user", "content": "prompt"}]
 
@@ -320,8 +329,9 @@ class FakeStudio:
     def duplicate_agent(self, agent_id, new_id, new_name=""):
         return {"agent_id": new_id}
 
-    def run_agent(self, agent, history, model, should_cancel=None, instructions=None):
+    def run_agent(self, agent, history, model, should_cancel=None, instructions=None, attachments=None):
         self.agent_instructions = instructions
+        self.agent_attachments = attachments
         yield {"status": "progress", "message": "step 1"}
         yield {
             "status": "done",
@@ -851,7 +861,7 @@ def _():
 
     server, client = fresh_client()
 
-    def agent(agent, history, model, should_cancel=None, instructions=None):
+    def agent(agent, history, model, should_cancel=None, instructions=None, attachments=None):
         yield {"status": "progress", "message": "step 1"}
         server.ACTIVE_RUN.cancel()
         assert should_cancel() is True  # the engine sees the stop between steps
@@ -1006,6 +1016,18 @@ def _():
     server.mdb.get_session = lambda i: None if i == server.mdb.MISSING else {"id": i}
     assert client.get(url).json() == {"text": "", "language": "ja", "max": 2000}
     assert client.get(f"/api/sessions/{server.mdb.MISSING}/instructions").status_code == 404
+
+
+@check("y14. attached files reach the prompt builder and the agent; no attachments, nothing passed")
+def _():
+    server, client = fresh_client()
+    client.post("/api/chat", json={"text": "a"}, headers=ORIGIN)
+    assert server.mdb.prompt_attachments == [], server.mdb.prompt_attachments
+    server.mdb.attach_docs = [{"name": "f.pdf", "method": "text", "pages": [{"page": 1, "text": "添付の本文"}]}]
+    client.post("/api/chat", json={"text": "a"}, headers=ORIGIN)
+    assert server.mdb.prompt_attachments == [{"name": "f.pdf", "method": "text", "page": 1, "text": "添付の本文"}]
+    client.post("/api/chat", json={"text": "a", "agent_id": "clinical_investigator"}, headers=ORIGIN)
+    assert getattr(server.studio, "agent_attachments", None), "the agent path gets them too"
 
 
 @check("y13. OCR switch: needs an explicit acknowledgement to turn on, turns off at once, status shows it")

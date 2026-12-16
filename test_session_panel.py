@@ -560,6 +560,17 @@ def _():
         assert mdb.detect_language(text) == want, (text, mdb.detect_language(text))
 
 
+@check("s2. a selected skill does not swallow the user's rules or the language setting")
+def _():
+    sid = seed()
+    en = mdb.get_messages(sid) + [{"role": "user", "content": "Please explain the steps."}]
+    skill = {"skill_id": "x", "system_instructions": "Skill rule.", "output_template": "T"}
+    rules = {"global": "", "chat": "Use at most three bullets.", "language_global": "auto", "language_chat": "en"}
+    msgs = mdb.build_prompt_messages(en, [], skill=skill, follow_up=True, instructions=rules)
+    assert "Skill rule." in msgs[0]["content"] and "Use at most three bullets." in msgs[0]["content"]
+    assert msgs[-1]["content"].endswith(mdb.LANGUAGE_SUFFIX["en"])
+
+
 @check("t. global and chat instructions are stored, replaced, cleared; a missing chat is None; details carries the chat's")
 def _():
     assert mdb.get_global_instructions() == ""

@@ -520,6 +520,7 @@ def run_agent(
     search_fn: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
     instructions: Optional[Dict[str, str]] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """Run an agent step by step, yielding progress dicts for `st.status`."""
     try:
@@ -643,7 +644,8 @@ def run_agent(
                     except Exception as exc:  # noqa: BLE001
                         entry["error"] = f"検索失敗: {exc}"
                 prompt = build_prompt_messages(
-                    messages, passages, skill=skill, follow_up=False, instructions=instructions
+                    messages, passages, skill=skill, follow_up=False, instructions=instructions,
+                    attachments=attachments,
                 )
                 draft = call_ollama(model, prompt, temperature=0.0, timeout=300)
                 entry["skill_id"] = skill["skill_id"]

@@ -26,6 +26,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+import attachments as att
 import memory_db as mdb
 import rag_engine as rag
 import studio_engine as studio
@@ -38,6 +39,7 @@ PORT = 8600
 ALLOWED_HOSTS = {"127.0.0.1:8600", "localhost:8600"}
 ALLOWED_ORIGINS = {"http://127.0.0.1:8600", "http://localhost:8600"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024  # any request body; the largest legitimate one is a PDF upload
 MAX_CHAT_CHARS = 20000
 
 CSP = (
@@ -126,8 +128,16 @@ async def _async_events(iterator) -> AsyncIterator[Dict[str, Any]]:
         yield item
 
 
+class _BodyTooLarge(Exception):
+    pass
+
+
 class SecurityMiddleware:
-    """Pure ASGI: no BaseHTTPMiddleware, so streaming is untouched."""
+    """Pure ASGI: no BaseHTTPMiddleware, so streaming is untouched.
+
+    Also caps every request body: a chunked upload has no Content-Length, and the multipart
+    parser would otherwise spool all of it to disk before a route could look at its size.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -145,8 +155,21 @@ class SecurityMiddleware:
         if method not in ("GET", "HEAD"):
             if headers.get("origin", "") not in ALLOWED_ORIGINS or headers.get("x-jjda") != "1":
                 return await self._reject(send, 403)
+            declared = headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+                return await self._reject(send, 413, "too_large")
 
         is_api = scope.get("path", "").startswith("/api")
+        seen = 0
+
+        async def limited_receive():
+            nonlocal seen
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > MAX_BODY_BYTES:
+                    raise _BodyTooLarge
+            return message
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
@@ -160,15 +183,15 @@ class SecurityMiddleware:
                 message["headers"] = raw
             await send(message)
 
-        return await self.app(scope, receive, send_wrapper)
+        return await self.app(scope, limited_receive, send_wrapper)
 
-    async def _reject(self, send, status: int):
+    async def _reject(self, send, status: int, error: str = "forbidden"):
         raw = [(b"content-type", b"application/json")]
         for name, value in SECURITY_HEADERS:
             raw.append((name.encode(), value.encode()))
         raw.append((b"cache-control", b"no-store"))
         await send({"type": "http.response.start", "status": status, "headers": raw})
-        await send({"type": "http.response.body", "body": b'{"error":"forbidden"}'})
+        await send({"type": "http.response.body", "body": json.dumps({"error": error}).encode()})
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +411,70 @@ async def session_instructions(request: Request):
     return JSONResponse({"text": saved, "language": kept, "max": mdb.INSTRUCTIONS_MAX})
 
 
+ATTACH_ERRORS = {  # stable codes for the UI; the HTTP status comes from AttachmentError
+    "ocr_disabled", "empty_file", "too_large", "unsupported_type", "bad_file", "too_many_pages",
+    "page_too_large", "too_much_text", "ocr_failed", "no_text", "image_too_large",
+}
+
+
+async def attachments_collection(request: Request):
+    """List (GET) or add (POST, multipart `file`) the files attached to one chat."""
+    session_id = request.path_params["session_id"]
+    if not _valid_session_id(session_id):
+        return _bad("bad_id")
+    if await run_in_threadpool(mdb.get_session, session_id) is None:
+        return _bad("not_found", 404)
+    if request.method == "GET":
+        return JSONResponse(
+            {"attachments": await run_in_threadpool(mdb.list_attachments, session_id), "max": mdb.MAX_ATTACHMENTS}
+        )
+
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > att.MAX_ATTACH_BYTES + 1_000_000:
+        return _bad("too_large", 413)
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "filename"):
+        return _bad("no_file")
+    data = await upload.read()
+    if len(data) > att.MAX_ATTACH_BYTES:
+        return _bad("too_large", 413)
+    if await run_in_threadpool(mdb.count_attachments, session_id) >= mdb.MAX_ATTACHMENTS:
+        return _bad("too_many", 409)
+    if not HEAVY_LOCK.acquire(blocking=False):  # reading a scan is as heavy as answering
+        return _bad("busy", 409)
+    try:
+        result = await run_in_threadpool(att.extract, str(upload.filename or ""), data)
+    except att.AttachmentError as exc:
+        return _bad(exc.code if exc.code in ATTACH_ERRORS else "bad_file", exc.status)
+    except Exception:  # noqa: BLE001
+        LOG.exception("attachment failed")
+        return _bad("attach_failed", 500)
+    finally:
+        HEAVY_LOCK.release()
+    try:
+        summary = await run_in_threadpool(
+            mdb.add_attachment, session_id, result["name"], result["kind"], result["method"],
+            result["pages"], result["truncated"],
+        )
+    except mdb.AttachmentLimit:
+        return _bad("too_many", 409)
+    if summary is None:
+        return _bad("not_found", 404)
+    return JSONResponse(summary, status_code=201)
+
+
+async def attachment_item(request: Request):
+    """Remove one attached file from a chat."""
+    session_id = request.path_params["session_id"]
+    raw = request.path_params["attachment_id"]
+    if not _valid_session_id(session_id) or not raw.isdigit() or len(raw) > 9:
+        return _bad("bad_id")
+    if not await run_in_threadpool(mdb.delete_attachment, session_id, int(raw)):
+        return _bad("not_found", 404)
+    return JSONResponse({"deleted": True})
+
+
 EXPORT_FORMATS = {
     "md": ("text/markdown; charset=utf-8", "session_export_markdown"),
     "json": ("application/json; charset=utf-8", "session_export_json"),
@@ -551,6 +638,8 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         return
 
     instructions = await run_in_threadpool(mdb.get_instructions, session_id)
+    docs = await run_in_threadpool(mdb.get_attachment_docs, session_id)
+    attach_chunks = mdb.select_attachment_chunks(docs, clean) if docs else []
 
     mode_used = "chat"
     citations: List[Dict[str, Any]] = []
@@ -561,7 +650,8 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         mode_used = f"agent:{agent['agent_id']}"
         yield _sse("status", {"stage": "agent", "detail": agent["agent_id"]})
         iterator = studio.run_agent(
-            agent, history, model, should_cancel=lambda: token.cancelled, instructions=instructions
+            agent, history, model, should_cancel=lambda: token.cancelled, instructions=instructions,
+            attachments=attach_chunks,
         )
         agent_started = time.perf_counter()
         async for event in _async_events(iterator):
@@ -626,7 +716,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         citations = _citations_from_hits(hits)
         yield _sse("citations", {"citations": citations})
 
-        if not hits:
+        if not hits and not attach_chunks:
             # Nothing to ground on: a local model would invent guidance and references.
             yield _sse("answer", {"text": NO_SOURCES_ANSWER})
             await run_in_threadpool(
@@ -645,12 +735,12 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             summary = await run_in_threadpool(mdb.get_summary, session_id)
             prompt = await run_in_threadpool(
                 mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1,
-                summary=summary, instructions=instructions,
+                summary=summary, instructions=instructions, attachments=attach_chunks,
             )
             answer = await run_in_threadpool(
                 mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
             )
-            notice = await run_in_threadpool(mdb.grounding_notice, answer, hits)
+            notice = await run_in_threadpool(mdb.grounding_notice, answer, list(hits) + attach_chunks)
             ungrounded = bool(notice)
             answer += notice
         except mdb.RunCancelled:
@@ -943,6 +1033,8 @@ routes = [
     Route("/api/sessions/{session_id}/details", session_details, methods=["GET"]),
     Route("/api/sessions/{session_id}/compact", session_compact, methods=["POST"]),
     Route("/api/sessions/{session_id}/instructions", session_instructions, methods=["GET", "PUT"]),
+    Route("/api/sessions/{session_id}/attachments", attachments_collection, methods=["GET", "POST"]),
+    Route("/api/sessions/{session_id}/attachments/{attachment_id}", attachment_item, methods=["DELETE"]),
     Route("/api/instructions", instructions_global, methods=["GET", "PUT"]),
     Route("/api/settings/ocr", settings_ocr, methods=["PUT"]),
     Route("/api/sessions/{session_id}/export", session_export, methods=["GET"]),
@@ -987,6 +1079,7 @@ app = Starlette(
         else Route("/{rest:path}", not_built, methods=["GET"]),
     ],
     middleware=[],  # Security is added below as raw ASGI so streaming stays intact.
+    exception_handlers={_BodyTooLarge: lambda request, exc: _bad("too_large", 413)},
 )
 app = SecurityMiddleware(app)
 

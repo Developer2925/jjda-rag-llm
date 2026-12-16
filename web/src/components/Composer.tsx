@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Button,
+  Chip,
   ListBox,
   Select,
+  Spinner,
   Surface,
   TextArea,
   TextField,
@@ -11,11 +13,25 @@ import {
 import {
   ArrowBendDownRight,
   ArrowUp,
+  FileText,
   ListPlus,
+  Paperclip,
   Stop,
+  X,
 } from "@phosphor-icons/react";
-import { t, type Lang } from "../i18n";
-import type { Skill } from "../api";
+import { fmt, t, type Lang } from "../i18n";
+import type { Attachment, Skill } from "../api";
+
+/** Files attached to this chat. Given only where a chat exists to hold them. */
+export type AttachProps = {
+  items: Attachment[];
+  max: number;
+  /** Name of the file being read right now. */
+  reading: string | null;
+  disabled?: boolean;
+  onAdd: (file: File) => void;
+  onRemove: (id: number) => void;
+};
 
 type Props = {
   lang: Lang;
@@ -38,6 +54,7 @@ type Props = {
   models?: string[];
   model?: string;
   onModel?: (name: string) => void;
+  attach?: AttachProps;
 };
 
 export function Composer({
@@ -57,7 +74,9 @@ export function Composer({
   models = [],
   model,
   onModel,
+  attach,
 }: Props) {
+  const fileRef = useRef<HTMLInputElement>(null);
   const label = compact ? t(lang, "followUp") : t(lang, "placeholder");
   const queueing = Boolean(busy && onStop);
   const canSend = value.trim().length > 0 && (!busy || queueing);
@@ -141,6 +160,36 @@ export function Composer({
     </div>
   );
 
+  const attachButton = attach ? (
+    <>
+      <input
+        ref={fileRef}
+        type="file"
+        hidden
+        accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) attach.onAdd(file);
+          event.target.value = "";
+        }}
+      />
+      <Tooltip delay={300}>
+        <Button
+          isIconOnly
+          variant="ghost"
+          aria-label={t(lang, "attachLabel")}
+          isDisabled={Boolean(attach.disabled) || attach.reading !== null || attach.items.length >= attach.max}
+          onPress={() => fileRef.current?.click()}
+        >
+          <Paperclip size={18} />
+        </Button>
+        <Tooltip.Content>
+          {attach.items.length >= attach.max ? t(lang, "attachFull") : t(lang, "attachHelp")}
+        </Tooltip.Content>
+      </Tooltip>
+    </>
+  ) : null;
+
   const modelOptions = model && !models.includes(model) ? [model, ...models] : models;
   const modelSelect = (
     <Select
@@ -172,6 +221,18 @@ export function Composer({
       <Surface
         variant="default"
         className="field-card relative w-full rounded-[20px] border-0 p-3"
+        onDragOver={attach ? (event) => event.preventDefault() : undefined}
+        onDrop={
+          attach
+            ? (event) => {
+                event.preventDefault();
+                const file = event.dataTransfer.files?.[0];
+                if (file && !attach.disabled && attach.reading === null && attach.items.length < attach.max) {
+                  attach.onAdd(file);
+                }
+              }
+            : undefined
+        }
         onFocus={(event) => {
           if (event.target instanceof HTMLTextAreaElement) setFocused(true);
         }}
@@ -187,6 +248,41 @@ export function Composer({
           setFocused(false);
         }}
       >
+        {attach && (attach.items.length > 0 || attach.reading !== null) ? (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {attach.items.map((a) => (
+              <Chip key={a.id} variant="secondary" size="sm" className="max-w-full">
+                <FileText size={14} />
+                <Chip.Label className="max-w-[220px] truncate">
+                  {a.name}
+                  <span className="ml-1.5 text-[var(--muted)]">
+                    {fmt(t(lang, "attachMeta"), { n: a.pages })}
+                    {a.method === "ocr" ? ` · ${t(lang, "attachOcr")}` : ""}
+                  </span>
+                </Chip.Label>
+                <Button
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
+                  className="size-5 min-w-0"
+                  aria-label={fmt(t(lang, "attachRemove"), { name: a.name })}
+                  isDisabled={attach.disabled}
+                  onPress={() => attach.onRemove(a.id)}
+                >
+                  <X size={12} />
+                </Button>
+              </Chip>
+            ))}
+            {attach.reading !== null ? (
+              <Chip variant="secondary" size="sm" className="max-w-full">
+                <Spinner size="sm" />
+                <Chip.Label className="max-w-[260px] truncate">
+                  {fmt(t(lang, "attachReading"), { name: attach.reading })}
+                </Chip.Label>
+              </Chip>
+            ) : null}
+          </div>
+        ) : null}
         <div
           className={compact ? "transition-[padding] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]" : undefined}
           style={compact ? { paddingRight: footer ? 0 : buttonsW + 8 } : undefined}
@@ -224,13 +320,16 @@ export function Composer({
             </div>
           </div>
         ) : null}
-        {compact && models.length > 0 ? (
+        {compact && (models.length > 0 || attach) ? (
           <div
             className={`absolute bottom-3 left-3 transition-[opacity,visibility] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
               footer ? "visible opacity-100" : "invisible opacity-0"
             }`}
           >
-            {modelSelect}
+            <div className="flex items-center gap-1">
+              {attachButton}
+              {models.length > 0 ? modelSelect : null}
+            </div>
           </div>
         ) : null}
         {compact ? sendButton : null}
@@ -238,6 +337,7 @@ export function Composer({
         {compact ? null : (
           <div className="mt-1 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
+              {attachButton}
               <Select
                 variant="secondary"
                 aria-label={t(lang, "skillLabel")}

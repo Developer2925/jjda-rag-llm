@@ -126,6 +126,8 @@ export type Message = {
   mode_used?: string | null;
   model_used?: string | null;
   citations?: Citation[];
+  /** Set on an answer that just arrived: the thread types it out once. Never stored. */
+  typing?: boolean;
 };
 
 export type Volume = {
@@ -274,4 +276,26 @@ export function upload(file: File, onEvent: (e: SseEvent) => void) {
   const form = new FormData();
   form.append("file", file);
   return stream("/api/upload", { headers: WRITE_HEADERS, body: form }, onEvent);
+}
+
+export type Attachment = {
+  id: number;
+  name: string;
+  kind: "pdf" | "png" | "jpeg";
+  method: "text" | "ocr";
+  pages: number;
+  chars: number;
+  truncated: boolean;
+};
+export const listAttachments = (id: string) =>
+  request<{ attachments: Attachment[]; max: number }>("GET", `/api/sessions/${id}/attachments`);
+export const deleteAttachment = (id: string, attachmentId: number) =>
+  request<{ deleted: boolean }>("DELETE", `/api/sessions/${id}/attachments/${attachmentId}`);
+/** Read one file to text on this Mac and attach it to the chat. Slow for scans (OCR). */
+export async function uploadAttachment(id: string, file: File): Promise<Attachment> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`/api/sessions/${id}/attachments`, { method: "POST", headers: WRITE_HEADERS, body: form });
+  if (!res.ok) throw await failure(res);
+  return (await res.json()) as Attachment;
 }
