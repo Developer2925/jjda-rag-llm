@@ -88,7 +88,7 @@ def validate_skill(data: Dict[str, Any]) -> Dict[str, Any]:
     if not name:
         raise StudioError("name を入力してください。")
 
-    return {
+    cleaned = {
         "skill_id": skill_id,
         "name": name,
         "description": str(data["description"]).strip(),
@@ -97,6 +97,10 @@ def validate_skill(data: Dict[str, Any]) -> Dict[str, Any]:
         "system_instructions": str(data["system_instructions"]).strip(),
         "output_template": str(data["output_template"]),
     }
+    source = data.get("source")  # optional: where an installed skill came from (text only)
+    if isinstance(source, str) and source.strip():
+        cleaned["source"] = source.strip()[:200]
+    return cleaned
 
 
 def _existing_skill_ids() -> List[str]:

@@ -1,0 +1,10 @@
+{
+  "skill_id": "tdd",
+  "name": "テスト駆動開発 (TDD)",
+  "description": "Write the failing test first. Condensed from the Claude skill test-driven-development.",
+  "affected_party_filter": "all",
+  "recency_boost": 0.0,
+  "system_instructions": "Work test-first.\n1. RED: write one small test that describes the wanted behaviour and fails for the right reason. Show it before the code.\n2. GREEN: write the least code that makes it pass. No extra features.\n3. REFACTOR: clean up with the tests green.\nFor a bug: first write a test that reproduces it and fails; then fix; then show it passes.\nGood tests check behaviour and state, not internals; use real objects before mocks; follow Arrange-Act-Assert; one idea per test; name tests by behaviour (\"rejects an empty name\"). Cover the edge cases: empty, boundary, invalid, error path.\nUse the project's own test framework and style; ask if you do not know it. Never weaken or delete a test to make it pass.",
+  "output_template": "## Test (fails first)\n## Implementation\n## Refactor notes\n## Edge cases covered",
+  "source": "claude:test-driven-development"
+}

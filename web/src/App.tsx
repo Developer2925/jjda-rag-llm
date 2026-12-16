@@ -20,6 +20,7 @@ import {
   searchSessions,
   uploadAttachment,
   type Agent,
+  type Effort,
   type MsgFile,
   type SearchHit,
   type Session,
@@ -38,6 +39,8 @@ const LANG_KEY = "jjda.lang";
 const PANEL_KEY = "jjda.panel";
 const MODE_KEY = "jjda.mode";
 const DEFAULT_MODELS = ["qwen3:8b", "qwen2.5:7b"];
+const DEFAULT_CHAT_MODELS = [...DEFAULT_MODELS, "qwen2.5-coder:7b"];
+const EFFORT_KEY = "jjda.effort";
 
 function readTheme(): ThemeMode {
   const saved = localStorage.getItem(THEME_KEY);
@@ -66,6 +69,11 @@ export default function App() {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [mode, setMode] = useState<SessionKind>(readMode);
+  const [effort, setEffortState] = useState<Effort>(() => (localStorage.getItem(EFFORT_KEY) === "deep" ? "deep" : "fast"));
+  const setEffort = (next: Effort) => {
+    setEffortState(next);
+    localStorage.setItem(EFFORT_KEY, next);
+  };
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchHit[] | null>(null);
   const [searchFailed, setSearchFailed] = useState(false);
@@ -84,7 +92,7 @@ export default function App() {
     [mode],
   );
 
-  const chat = useChat(reloadSessions, mode);
+  const chat = useChat(reloadSessions, mode, effort);
 
   useEffect(() => {
     localStorage.setItem(MODE_KEY, mode);
@@ -160,7 +168,12 @@ export default function App() {
     void Promise.all([reloadStatus(), reloadSkills(), reloadAgents()]);
   }, [reloadStatus, reloadSkills, reloadAgents]);
 
-  const models = status?.models?.length ? status.models : DEFAULT_MODELS;
+  // Chat mode also offers the coder model; RAG mode flags its recommended model.
+  const ragModels = status?.models?.length ? status.models : DEFAULT_MODELS;
+  const chatModels = status?.chat_models?.length ? status.chat_models : DEFAULT_CHAT_MODELS;
+  const models = mode === "chat" ? chatModels : ragModels;
+  const recommended = mode === "rag" ? status?.recommended : undefined;
+  const thinking = status?.thinking ?? [];
   const hasChat = chat.state.messages.length > 0;
 
   // The URL hash is the source of truth for the screen; state follows it.
@@ -368,6 +381,10 @@ export default function App() {
               autoK={chat.autoK}
               onAutoK={chat.setAutoK}
               models={models}
+              recommended={recommended}
+              thinking={thinking}
+              effort={effort}
+              onEffort={setEffort}
               onModel={chat.setModel}
               onCompact={() => void compactNow()}
               onOpenLibrary={() => go("library")}
@@ -380,6 +397,10 @@ export default function App() {
               status={status}
               skills={skills}
               models={models}
+              recommended={recommended}
+              thinking={thinking}
+              effort={effort}
+              onEffort={setEffort}
               mode={mode}
               busy={chat.state.busy}
               onSend={sendFromHome}

@@ -45,8 +45,13 @@ TEMPERATURE = 0.0
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
 
-MODEL_CHOICES: List[str] = ["qwen3:8b", "qwen2.5:7b"]
+MODEL_CHOICES: List[str] = ["qwen3:8b", "qwen2.5:7b"]  # RAG chats: grounded answers only
+CHAT_MODELS: List[str] = ["qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"]  # general chats add the coder model
 DEFAULT_MODEL = "qwen3:8b"
+RAG_RECOMMENDED = "qwen3:8b"  # chip in the RAG picker; a choice, not a measured head-to-head (see DECISION-LOG)
+THINKING_MODELS: List[str] = ["qwen3:8b"]  # models with an Ollama thinking switch; effort "deep" = thinking on
+THINK_NUM_PREDICT = 4000  # reasoning tokens count against the budget
+THINK_TIMEOUT = 600
 LOADED_MODEL_NAMES: List[str] = ["qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"]
 
 SLIDING_WINDOW = 4
@@ -790,11 +795,16 @@ def is_qwen3(model: str) -> bool:
     return "qwen3" in str(model or "").lower()
 
 
+def supports_thinking(model: str) -> bool:
+    return str(model) in THINKING_MODELS
+
+
 def build_chat_payload(
     model: str,
     messages: Iterable[Dict[str, Any]],
     temperature: float = TEMPERATURE,
     num_predict: int = NUM_PREDICT,
+    think: bool = False,
 ) -> Dict[str, Any]:
     """The ONLY /api/chat payload builder. Used by app.py and studio_engine.py."""
     payload: Dict[str, Any] = {
@@ -812,7 +822,7 @@ def build_chat_payload(
         "keep_alive": KEEP_ALIVE,
     }
     if is_qwen3(model):
-        payload["think"] = False
+        payload["think"] = bool(think)
     return payload
 
 
@@ -984,9 +994,10 @@ def call_ollama(
     temperature: float = TEMPERATURE,
     num_predict: int = NUM_PREDICT,
     timeout: int = 300,
+    think: bool = False,
 ) -> str:
     """One blocking /api/chat call. Returns plain text without think blocks."""
-    payload = build_chat_payload(model, messages, temperature, num_predict)
+    payload = build_chat_payload(model, messages, temperature, num_predict, think)
     token = _CANCEL.get()
     if token is not None and token.cancelled:
         raise RunCancelled()

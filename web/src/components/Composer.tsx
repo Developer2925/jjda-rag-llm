@@ -20,7 +20,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
-import type { Attachment, SessionKind, Skill } from "../api";
+import type { Attachment, Effort, SessionKind, Skill } from "../api";
 
 /** Files attached to this chat. Given only where a chat exists to hold them. */
 export type AttachProps = {
@@ -56,6 +56,12 @@ type Props = {
   models?: string[];
   model?: string;
   onModel?: (name: string) => void;
+  /** RAG picker: the model to flag with a Recommended chip. */
+  recommended?: string;
+  /** Models that have a thinking switch; the Effort picker shows for these only. */
+  thinking?: string[];
+  effort?: Effort;
+  onEffort?: (effort: Effort) => void;
   attach?: AttachProps;
   /** Home composer only: Chat mode asks for anything, RAG mode for an incident. */
   mode?: SessionKind;
@@ -78,6 +84,10 @@ export function Composer({
   models = [],
   model,
   onModel,
+  recommended,
+  thinking = [],
+  effort = "fast",
+  onEffort,
   attach,
   mode,
 }: Props) {
@@ -225,27 +235,64 @@ export function Composer({
   const modelSelect = (
     <Select
       variant="secondary"
+      className="min-w-0 max-w-[9.5rem] sm:max-w-[15rem]"
       aria-label={t(lang, "modelLabel")}
       selectedKey={model}
       onSelectionChange={(key) => {
         if (key != null) onModel?.(String(key));
       }}
     >
-      <Select.Trigger className="field-bare">
-        <Select.Value />
+      <Select.Trigger className="field-bare w-full min-w-0">
+        <Select.Value className="truncate">{({ selectedText }) => selectedText}</Select.Value>
         <Select.Indicator />
       </Select.Trigger>
       <Select.Popover>
         <ListBox>
           {modelOptions.map((name) => (
-            <ListBox.Item key={name} id={name}>
-              {name}
+            <ListBox.Item key={name} id={name} textValue={name}>
+              <span className="flex items-center gap-2">
+                {name}
+                {name === recommended ? (
+                  <Chip size="sm" color="success" variant="soft">
+                    <Chip.Label>{t(lang, "recommendedChip")}</Chip.Label>
+                  </Chip>
+                ) : null}
+              </span>
             </ListBox.Item>
           ))}
         </ListBox>
       </Select.Popover>
     </Select>
   );
+
+  // Effort: only for a model with a thinking switch. Fast = off, Deep = on (slower, longer answers).
+  const effortSelect =
+    onEffort && model && thinking.includes(model) ? (
+      <Select
+        variant="secondary"
+        className="min-w-0 max-w-[9.5rem] sm:max-w-[15rem]"
+        aria-label={t(lang, "effortLabel")}
+        selectedKey={effort}
+        onSelectionChange={(key) => {
+          if (key === "fast" || key === "deep") onEffort(key);
+        }}
+      >
+        <Select.Trigger className="field-bare w-full min-w-0">
+          <Select.Value className="truncate" />
+          <Select.Indicator />
+        </Select.Trigger>
+        <Select.Popover>
+          <ListBox>
+            <ListBox.Item id="fast" textValue={t(lang, "effortFast")}>
+              {t(lang, "effortFast")}
+            </ListBox.Item>
+            <ListBox.Item id="deep" textValue={t(lang, "effortDeep")}>
+              {t(lang, "effortDeep")}
+            </ListBox.Item>
+          </ListBox>
+        </Select.Popover>
+      </Select>
+    ) : null;
 
   return (
     <div>
@@ -364,9 +411,10 @@ export function Composer({
               footer ? "visible opacity-100" : "invisible opacity-0"
             }`}
           >
-            <div className="flex items-center gap-1">
+            <div className="flex min-w-0 items-center gap-1">
               {attachButton}
               {models.length > 0 ? modelSelect : null}
+              {effortSelect}
             </div>
           </div>
         ) : null}
@@ -374,18 +422,19 @@ export function Composer({
 
         {compact ? null : (
           <div className="mt-1 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
               {attachButton}
               <Select
                 variant="secondary"
+                className="min-w-0 max-w-[7.5rem] sm:max-w-[15rem]"
                 aria-label={t(lang, "skillLabel")}
                 selectedKey={skillId}
                 onSelectionChange={(key) => {
                   if (key != null) onSkill?.(String(key));
                 }}
               >
-                <Select.Trigger className="field-bare">
-                  <Select.Value />
+                <Select.Trigger className="field-bare w-full min-w-0">
+                  <Select.Value className="truncate" />
                   <Select.Indicator />
                 </Select.Trigger>
                 <Select.Popover>
@@ -401,6 +450,7 @@ export function Composer({
               </Select>
 
               {modelSelect}
+              {effortSelect}
             </div>
             {sendButton}
           </div>

@@ -8,9 +8,13 @@ export type SystemStatus = {
   [key: string]: unknown;
 };
 
-export type Status = { system: SystemStatus; models: string[]; count: number; context_limit?: number; ocr_enabled?: boolean; ocr_forced?: boolean };
+/** How hard a thinking-capable model reasons: fast = off, deep = on (slower). */
+export type Effort = "fast" | "deep";
+export type Status = { system: SystemStatus; models: string[]; chat_models?: string[]; recommended?: string; thinking?: string[]; count: number; context_limit?: number; ocr_enabled?: boolean; ocr_forced?: boolean };
 
 export type Skill = {
+  /** Where an installed skill came from (text), e.g. github:owner/repo. */
+  source?: string;
   skill_id: string;
   name: string;
   description?: string;
@@ -218,6 +222,10 @@ export const saveItem = <T,>(kind: Kind, id: string | null, data: T) =>
   id
     ? request<{ item: T }>("PUT", `/api/${kind}/${id}`, data)
     : request<{ item: T }>("POST", `/api/${kind}`, data);
+/** A skill found in a GitHub repo, not saved yet. */
+export type SkillDraft = Skill & { chars: number; cut: boolean; warn: boolean };
+export const fetchSkills = async (url: string) =>
+  (await request<{ items: SkillDraft[] }>("POST", "/api/skills/fetch", { url })).items;
 export const deleteItem = (kind: Kind, id: string) => request<unknown>("DELETE", `/api/${kind}/${id}`);
 export const duplicateItem = <T,>(kind: Kind, id: string) =>
   request<{ item: T }>("POST", `/api/${kind}/${id}/duplicate`, {});
@@ -261,6 +269,7 @@ export type ChatPayload = {
   model: string;
   skill_id?: string | null;
   agent_id?: string | null;
+  effort?: Effort;
   session_id?: string | null;
   /** Kind of a new session; an existing session keeps its own. */
   mode?: SessionKind;

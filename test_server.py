@@ -76,8 +76,13 @@ class FakeMDB:
     session_kind = {}
     session_title = {}
 
+    gone = frozenset()  # session ids that were deleted
+
     def get_session(self, session_id):
-        if session_id in ("sess_1", "sess_chat") or session_id in self.session_kind:
+        import re
+
+        real_id = bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", str(session_id)))
+        if session_id in ("sess_1", "sess_chat") or session_id in self.session_kind or (real_id and session_id not in self.gone):
             return {"id": session_id, "kind": self.session_kind.get(session_id, "rag"),
                     "title": self.session_title.get(session_id, "x")}
         return None
@@ -257,6 +262,14 @@ class FakeMDB:
 
     DEFAULT_MODEL = "qwen3:8b"
     MODEL_CHOICES = ["qwen3:8b", "qwen2.5:7b"]
+    CHAT_MODELS = ["qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"]
+    RAG_RECOMMENDED = "qwen3:8b"
+    THINKING_MODELS = ["qwen3:8b"]
+    THINK_NUM_PREDICT = 4000
+    THINK_TIMEOUT = 600
+
+    def supports_thinking(self, model):
+        return model in self.THINKING_MODELS
 
 
 class FakeRAG:
@@ -1254,6 +1267,82 @@ def _():
     server2.mdb.pending_files = [{"id": 7, "name": "scan.png"}]
     client2.post("/api/chat", json={"text": "要約して", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
     assert server2.mdb.linked == (sid, "msg_1")
+
+
+@check("z12. Chat accepts the coder model, RAG does not (it falls back to the default); status lists both sets and the RAG recommendation")
+def _():
+    server, client = fresh_client()
+    body = client.get("/api/status").json()
+    assert body["models"] == ["qwen3:8b", "qwen2.5:7b"], body
+    assert body["chat_models"] == ["qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"], body
+    assert body["recommended"] == "qwen3:8b" and body["thinking"] == ["qwen3:8b"], body
+    seen = []
+    server.mdb.call_ollama = lambda model, *a, **k: seen.append(model) or "1. 回答"
+    client.post("/api/chat", json={"text": "コードを書いて", "model": "qwen2.5-coder:7b", "mode": "chat"}, headers=ORIGIN)
+    client.post("/api/chat", json={"text": "転倒", "model": "qwen2.5-coder:7b", "mode": "rag"}, headers=ORIGIN)
+    client.post("/api/chat", json={"text": "転倒", "model": "llama3:8b", "mode": "chat"}, headers=ORIGIN)
+    assert seen == ["qwen2.5-coder:7b", "qwen3:8b", "qwen3:8b"], seen
+
+
+@check("z13. Effort 'deep' turns thinking on (bigger budget) for a thinking model only; anything else is 'fast'")
+def _():
+    server, client = fresh_client()
+    seen = []
+    server.mdb.call_ollama = lambda model, messages, temperature=0.0, timeout=300, **k: seen.append((model, timeout, k)) or "1. 回答"
+
+    def ask(model, effort):
+        body = {"text": "転倒", "model": model, "mode": "chat"}
+        if effort is not None:
+            body["effort"] = effort
+        client.post("/api/chat", json=body, headers=ORIGIN)
+        return seen[-1]
+
+    assert ask("qwen3:8b", "deep") == ("qwen3:8b", 600, {"think": True, "num_predict": 4000}), seen
+    assert ask("qwen3:8b", "fast") == ("qwen3:8b", 300, {}), seen
+    assert ask("qwen3:8b", None) == ("qwen3:8b", 300, {}), seen
+    assert ask("qwen3:8b", "max") == ("qwen3:8b", 300, {}), seen  # unknown value: fast
+    assert ask("qwen2.5:7b", "deep") == ("qwen2.5:7b", 300, {}), seen  # no thinking mode
+
+
+@check("z14. POST /api/skills/fetch: needs Origin; only a github.com repo URL; returns drafts; errors map to clear codes")
+def _():
+    import skill_install as si
+    server, client = fresh_client()
+    assert client.post("/api/skills/fetch", json={"url": "https://github.com/o/r"}).status_code == 403
+    r = client.post("/api/skills/fetch", json={"url": "https://evil.example/o/r"}, headers=ORIGIN)
+    assert r.status_code == 400 and r.json()["error"] == "bad_url", r.text
+    seen = {}
+
+    def find(url, ids):
+        seen["args"] = (url, sorted(ids))
+        return [{"skill_id": "a_b", "name": "A B"}]
+
+    server.skill_install.find_skills = find
+    r = client.post("/api/skills/fetch", json={"url": "https://github.com/o/r"}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json() == {"items": [{"skill_id": "a_b", "name": "A B"}]}, r.text
+    assert seen["args"][0] == "https://github.com/o/r" and isinstance(seen["args"][1], list), seen
+
+    def fail(code):
+        def f(url, ids):
+            raise si.SkillInstallError(code)
+        return f
+
+    for code, status in (("fetch_failed", 502), ("too_large", 413), ("no_skills", 422), ("bad_zip", 422), ("bad_url", 400)):
+        server.skill_install.find_skills = fail(code)
+        r = client.post("/api/skills/fetch", json={"url": "https://github.com/o/r"}, headers=ORIGIN)
+        assert (r.status_code, r.json()["error"]) == (status, code), (code, r.status_code, r.text)
+    assert client.post("/api/skills/fetch", content=b"x", headers=ORIGIN).status_code == 400
+
+
+@check("z15. A chat request for a session that no longer exists is a 404, not a server error")
+def _():
+    server, client = fresh_client()
+    server.mdb.gone = {"0a1b2c3d-0000-4000-8000-000000000000"}
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b",
+                                       "session_id": "0a1b2c3d-0000-4000-8000-000000000000"}, headers=ORIGIN)
+    assert r.status_code == 404 and r.json()["error"] == "not_found", (r.status_code, r.text)
+    assert server.HEAVY_LOCK.acquire(blocking=False), "lock left held"
+    server.HEAVY_LOCK.release()
 
 
 def main():

@@ -22,6 +22,8 @@ type Props = {
   /** Phone: leave the detail screen and show the list again. */
   onBack: () => void;
   onNew: () => void;
+  /** Extra buttons beside New (Skills: install from GitHub). */
+  listActions?: ReactNode;
   onSave: () => void;
   onDuplicate: () => void;
   onDelete: () => void;
@@ -71,10 +73,13 @@ export function StudioPage(p: Props) {
       >
         <div className="flex items-center justify-between gap-2 px-1">
           <h1 className="font-serif text-[34px] font-medium leading-none">{p.title}</h1>
-          <Button size="sm" variant="outline" className="h-11 lg:h-8" onPress={p.onNew}>
-            <Plus size={16} />
-            {t(p.lang, "new")}
-          </Button>
+          <div className="flex items-center gap-2">
+            {p.listActions}
+            <Button size="sm" variant="outline" className="h-11 lg:h-8" onPress={p.onNew}>
+              <Plus size={16} />
+              {t(p.lang, "new")}
+            </Button>
+          </div>
         </div>
         {p.items.length === 0 ? (
           <p className="mt-6 px-1 text-[13px] text-[var(--muted)]">{p.emptyText}</p>

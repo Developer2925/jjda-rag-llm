@@ -29,6 +29,7 @@ from starlette.staticfiles import StaticFiles
 import attachments as att
 import memory_db as mdb
 import rag_engine as rag
+import skill_install
 import studio_engine as studio
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -197,14 +198,14 @@ class SecurityMiddleware:
 # ---------------------------------------------------------------------------
 # status
 # ---------------------------------------------------------------------------
-SELECTABLE_MODELS = ("qwen3:8b", "qwen2.5:7b")  # chat models only; hides coder/other installs
 
 
 async def api_status(request: Request):
     try:
         system = await run_in_threadpool(mdb.get_system_status)
         installed = await run_in_threadpool(mdb.ollama_models_installed)
-        models = [m for m in SELECTABLE_MODELS if m in installed]
+        models = [m for m in mdb.MODEL_CHOICES if m in installed]  # RAG picker
+        chat_models = [m for m in mdb.CHAT_MODELS if m in installed]  # general chat picker (adds the coder model)
         count = await run_in_threadpool(rag.collection_count)
     except Exception:  # noqa: BLE001
         LOG.exception("status failed")
@@ -213,6 +214,9 @@ async def api_status(request: Request):
         {
             "system": system,
             "models": models,
+            "chat_models": chat_models,
+            "recommended": mdb.RAG_RECOMMENDED,
+            "thinking": [m for m in mdb.THINKING_MODELS if m in installed],
             "count": count,
             "context_limit": mdb.clamp_num_ctx(mdb.NUM_CTX),
             "ocr_enabled": rag.ocr_enabled(),
@@ -743,9 +747,6 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
     generation_s: Optional[float] = None
     ungrounded = False
 
-    if model not in mdb.MODEL_CHOICES:
-        model = mdb.DEFAULT_MODEL
-
     skill = await run_in_threadpool(studio.load_skill, skill_id) if skill_id else None
     agent = await run_in_threadpool(studio.load_agent, agent_id) if agent_id else None
 
@@ -765,6 +766,10 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         kind = data.get("mode") or "rag"
         session_id = await run_in_threadpool(mdb.create_session, _auto_title(clean) or "New chat", "patient", kind)
     chat_kind = kind == "chat"
+    if model not in (mdb.CHAT_MODELS if chat_kind else mdb.MODEL_CHOICES):
+        model = mdb.DEFAULT_MODEL
+    # Effort "deep" = the model's thinking mode, for models that have one; anything else is "fast".
+    deep = data.get("effort") == "deep" and mdb.supports_thinking(model)
     if replace_last and data.get("session_id"):
         # Edit or resend of the latest request: the old request and its answer go first.
         await run_in_threadpool(mdb.drop_last_turn, session_id)
@@ -883,8 +888,10 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
                 summary=summary, instructions=instructions, attachments=attach_chunks,
                 kind=kind,
             )
+            deep_args = {"think": True, "num_predict": mdb.THINK_NUM_PREDICT} if deep else {}
             answer = await run_in_threadpool(
-                mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
+                mdb.call_ollama, model, prompt, temperature=0.0,
+                timeout=mdb.THINK_TIMEOUT if deep else 300, **deep_args,
             )
             if chat_kind and not hits and not attach_chunks:
                 notice = ""  # nothing was retrieved, so there is nothing to check the answer against
@@ -976,6 +983,8 @@ async def api_chat(request: Request):
         return _bad("bad_id")
     if data.get("mode") is not None and data["mode"] not in SESSION_KINDS:
         return _bad("bad_mode")
+    if data.get("session_id") and await run_in_threadpool(mdb.get_session, data["session_id"]) is None:
+        return _bad("not_found", 404)  # deleted elsewhere: storing a message would fail on the foreign key
     if not HEAVY_LOCK.acquire(blocking=False):
         return _bad("busy", 409)
 
@@ -1086,6 +1095,32 @@ async def duplicate_route(request: Request, kind: str):
 
 async def skills_collection(request: Request):
     return await collection_route(request, "skills")
+
+
+SKILL_FETCH_LOCK = threading.Lock()
+SKILL_FETCH_STATUS = {"bad_url": 400, "fetch_failed": 502, "too_large": 413, "no_skills": 422, "bad_zip": 422}
+
+
+async def skills_fetch(request: Request):
+    """Find skills in a public GitHub repo. The only route that goes online; it saves nothing:
+    the page shows the drafts and saves the approved ones through the normal skill route."""
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    if not SKILL_FETCH_LOCK.acquire(blocking=False):
+        return _bad("busy", 409)
+    try:
+        skills = await run_in_threadpool(studio.list_skills)
+        ids = [str(x.get("skill_id", "")) for x in skills]
+        items = await run_in_threadpool(skill_install.find_skills, data.get("url"), ids)
+    except skill_install.SkillInstallError as exc:
+        return _bad(exc.code, SKILL_FETCH_STATUS.get(exc.code, 400))
+    except Exception:  # noqa: BLE001
+        LOG.exception("skill fetch failed")
+        return _bad("fetch_failed", 502)
+    finally:
+        SKILL_FETCH_LOCK.release()
+    return JSONResponse({"items": items})
 
 
 async def skills_item(request: Request):
@@ -1205,6 +1240,7 @@ routes = [
     Route("/api/chat", api_chat, methods=["POST"]),
     Route("/api/chat/stop", api_chat_stop, methods=["POST"]),
     Route("/api/skills", skills_collection, methods=["GET", "POST"]),
+    Route("/api/skills/fetch", skills_fetch, methods=["POST"]),
     Route("/api/skills/{item_id}", skills_item, methods=["GET", "PUT", "DELETE"]),
     Route("/api/skills/{item_id}/duplicate", skills_duplicate, methods=["POST"]),
     Route("/api/agents", agents_collection, methods=["GET", "POST"]),

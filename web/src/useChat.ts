@@ -8,6 +8,7 @@ import {
   stopChat,
   type Citation,
   type CompactResult,
+  type Effort,
   type Message,
   type SessionKind,
   type MsgFile,
@@ -89,10 +90,12 @@ function modelFromMessages(messages: Message[]): string {
   return [...messages].reverse().find((m) => m.model_used)?.model_used ?? EMPTY.model;
 }
 
-export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag") {
+export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag", effort: Effort = "fast") {
   const [state, setState] = useState<ChatState>(EMPTY);
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const effortRef = useRef(effort);
+  effortRef.current = effort; // read when a request goes out, so a queued request uses the effort of that moment
   const sessionRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   const queueRef = useRef<QueueItem[]>([]);
@@ -259,6 +262,7 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
             text,
             model,
             skill_id: skillId,
+            effort: effortRef.current === "deep" ? "deep" : undefined,
             session_id: sessionRef.current,
             mode: sessionRef.current ? undefined : modeRef.current,
             replace_last: replaceLast || undefined,

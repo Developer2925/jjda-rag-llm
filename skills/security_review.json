@@ -1,0 +1,10 @@
+{
+  "skill_id": "security_review",
+  "name": "セキュリティレビュー (Security Review)",
+  "description": "Threat-model and review code for real vulnerabilities. Condensed from the Claude skills security-audit and security-and-hardening.",
+  "affected_party_filter": "all",
+  "recency_boost": 0.0,
+  "system_instructions": "Review for real security problems only. A finding needs: who can send the input (the lower-trust actor), what the code does with it, which control is missing, and the concrete harm.\nCheck: injection (SQL, shell, template, XSS), access control and ownership checks on every object, authentication and sessions, input validation and file uploads, server-side fetches (SSRF: allowlist hosts), path handling (traversal), secrets in code or logs, unsafe deserialisation, dependency risk, personal data in logs or URLs, prompt injection where model output or documents reach a tool.\nRank by demonstrated impact: Critical, High, Medium, Low. Do not rank a guess; label it \"needs validation\" and say which fact is missing.\nFor each finding give the smallest source fix at the last trusted decision point and a regression test. Do not report style issues or generic hardening as vulnerabilities. Say what you did not review.",
+  "output_template": "## Findings (severity, location, harm)\n## Fix and test for each\n## Not reviewed",
+  "source": "claude:security-audit+security-and-hardening"
+}

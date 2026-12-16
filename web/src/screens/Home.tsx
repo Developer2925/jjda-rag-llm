@@ -5,7 +5,7 @@ import { Composer, type AttachProps } from "../components/Composer";
 import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
 import { NARROW, useMedia } from "../useMedia";
 import { t, type Lang } from "../i18n";
-import type { SessionKind, Skill, Status } from "../api";
+import type { Effort, SessionKind, Skill, Status } from "../api";
 
 type Props = {
   lang: Lang;
@@ -13,6 +13,10 @@ type Props = {
   skills: Skill[];
   busy: boolean;
   models: string[];
+  recommended?: string;
+  thinking?: string[];
+  effort?: Effort;
+  onEffort?: (effort: Effort) => void;
   mode: SessionKind;
   /** Files go to a new session first; resolves with an error code, or null when the request was sent. */
   onSend: (
@@ -27,10 +31,12 @@ type Props = {
 
 const MAX_FILES = 5;
 
-export function Home({ lang, status, skills, busy, models, mode, onSend, onOpenLibrary }: Props) {
+export function Home({ lang, status, skills, busy, models, recommended, thinking, effort, onEffort, mode, onSend, onOpenLibrary }: Props) {
   const [text, setText] = useState("");
   const [skillId, setSkillId] = useState("none");
-  const [model, setModel] = useState(models[0] ?? "qwen3:8b");
+  const [picked, setModel] = useState(models[0] ?? "qwen3:8b");
+  // RAG and Chat offer different models: a pick the current mode does not offer gives way to its first one.
+  const model = models.includes(picked) ? picked : (models[0] ?? picked);
 
   const [files, setFiles] = useState<File[]>([]);
   const [preparing, setPreparing] = useState<string | null>(null);
@@ -112,6 +118,10 @@ export function Home({ lang, status, skills, busy, models, mode, onSend, onOpenL
               models={models}
               model={model}
               onModel={setModel}
+              recommended={recommended}
+              thinking={thinking}
+              effort={effort}
+              onEffort={onEffort}
             />
           </div>
 

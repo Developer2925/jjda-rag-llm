@@ -126,6 +126,43 @@ body {
 .answer ol { list-style: decimal; padding-inline-start: 1.25rem; }
 .answer li::marker { color: var(--muted); }
 .answer strong { font-weight: 600; }
+.answer :not(pre) > code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  background: var(--surface-tertiary);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+/* Fenced code (CodeBlock): label bar + Copy, scrolls sideways instead of wrapping. */
+.code-block {
+  margin: 0.75rem 0;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-secondary);
+  overflow: hidden;
+}
+.code-block__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 2px 14px;
+  border-bottom: 1px solid var(--border);
+  font: 12px/20px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--muted);
+}
+.code-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  tab-size: 2;
+  font: 13px/22px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--foreground);
+}
+.code-block pre code { background: none; padding: 0; font: inherit; }
 
 /* Fields (Input, TextArea, Select trigger, composer card): no border, no shadow, no focus
    ring (user request, decision log 14). They stay findable through a tinted fill that

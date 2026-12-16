@@ -166,6 +166,20 @@ def _():
     assert "短く" in s
 
 
+@check("m12. model sets and thinking: coder only in chat, qwen3 thinks only when asked, others never")
+def _():
+    assert "qwen2.5-coder:7b" in mdb.CHAT_MODELS and "qwen2.5-coder:7b" not in mdb.MODEL_CHOICES
+    assert set(mdb.MODEL_CHOICES) <= set(mdb.CHAT_MODELS)
+    assert mdb.RAG_RECOMMENDED in mdb.MODEL_CHOICES
+    assert mdb.THINKING_MODELS == ["qwen3:8b"]
+    msgs = [{"role": "user", "content": "x"}]
+    assert mdb.build_chat_payload("qwen3:8b", msgs)["think"] is False
+    p = mdb.build_chat_payload("qwen3:8b", msgs, think=True, num_predict=4000)
+    assert p["think"] is True and p["options"]["num_predict"] == 4000
+    assert "think" not in mdb.build_chat_payload("qwen2.5:7b", msgs, think=True)
+    assert "think" not in mdb.build_chat_payload("qwen2.5-coder:7b", msgs)
+
+
 def main():
     failed = [name for name, ok, _ in RESULTS if not ok]
     print()

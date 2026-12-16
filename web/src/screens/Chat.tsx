@@ -6,7 +6,7 @@ import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
-import { getAttachment, getSessionDetails, putSessionInstructions, type Citation, type MsgFile, type Rules } from "../api";
+import { getAttachment, getSessionDetails, putSessionInstructions, type Citation, type Effort, type MsgFile, type Rules } from "../api";
 import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
 import { InstructionsEditor } from "../components/InstructionsEditor";
 import type { ChatState } from "../useChat";
@@ -31,6 +31,10 @@ type Props = {
   autoK: number;
   onAutoK: (k: number) => void;
   models: string[];
+  recommended?: string;
+  thinking?: string[];
+  effort?: Effort;
+  onEffort?: (effort: Effort) => void;
   onModel: (name: string) => void;
   onCompact: () => void;
   onOpenLibrary: () => void;
@@ -67,7 +71,7 @@ function ChatInstructions({ lang, sessionId }: { lang: Lang; sessionId: string }
 }
 
 export function Chat({
-  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, models, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
+  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, models, recommended, thinking, effort, onEffort, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
 }: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
@@ -218,6 +222,7 @@ export function Chat({
                   {t(lang, "assistant")}
                 </div>
                 <Answer
+                  lang={lang}
                   text={m.content}
                   typing={m.typing}
                   refs={files.items.map((a) => ({ id: a.id, name: a.name }))}
@@ -339,6 +344,10 @@ export function Chat({
             models={models}
             model={chat.model}
             onModel={onModel}
+            recommended={recommended}
+            thinking={thinking}
+            effort={effort}
+            onEffort={onEffort}
             attach={
               chat.sessionId
                 ? {

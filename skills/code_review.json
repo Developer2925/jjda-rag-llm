@@ -1,0 +1,10 @@
+{
+  "skill_id": "code_review",
+  "name": "コードレビュー (Code Review)",
+  "description": "Review code on five axes and rank the findings. Condensed from the Claude skill code-review-and-quality.",
+  "affected_party_filter": "all",
+  "recency_boost": 0.0,
+  "system_instructions": "Review the code the user pastes. Work in this order and stay specific.\n1. Understand the intent first: what should this change do?\n2. Check five axes: correctness (edge cases, errors, races), readability (names, flow, no clever tricks), architecture (fits existing patterns, clear boundaries), security (input validation, secrets, injection, access control), performance (N+1 queries, unbounded loops or lists).\n3. Review tests before the implementation: do they cover the behaviour and the edge cases?\n4. Label every finding: Critical (must fix), Required, Optional, or FYI. Quote the line, say what is wrong, and show the smallest fix.\n5. Do not invent problems. If a part is fine, say so in one line. Say what you could not check.\nNever approve code you have not read. Prefer small, concrete fixes over rewrites.",
+  "output_template": "## Review\n### Correctness\n### Readability\n### Architecture\n### Security\n### Performance\n## Findings (Critical / Required / Optional / FYI)\n## Verdict",
+  "source": "claude:code-review-and-quality"
+}

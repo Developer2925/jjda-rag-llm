@@ -1,6 +1,8 @@
 import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@heroui/react";
 import ReactMarkdown from "react-markdown";
+import { CodeBlock } from "./CodeBlock";
+import type { Lang } from "../i18n";
 
 const TICK_MS = 16;
 const MAX_MS = 4500; // a long answer still finishes typing within this
@@ -54,6 +56,7 @@ function linkify(children: ReactNode, refs: FileRef[], open: (id: number, page?:
 }
 
 type Props = {
+  lang?: Lang;
   /** Files attached to this chat. Their names in the answer open the preview. */
   refs?: FileRef[];
   onOpenRef?: (id: number, page?: number) => void;
@@ -65,7 +68,7 @@ type Props = {
 };
 
 /** The answer as markdown. A fresh one types itself out, follows the end of the thread, and can be skipped with a click. */
-export function Answer({ text, typing = false, refs, onOpenRef, children }: Props) {
+export function Answer({ lang = "en", text, typing = false, refs, onOpenRef, children }: Props) {
   const calm = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const animate = typing && !calm && text.length > 0;
   const [shown, setShown] = useState(animate ? 0 : text.length);
@@ -78,14 +81,15 @@ export function Answer({ text, typing = false, refs, onOpenRef, children }: Prop
   const sig = (refs ?? []).map((r) => `${r.id}:${r.name}`).join("\n");
   const components = useMemo(() => {
     const list = refs ?? [];
-    if (list.length === 0 || !open.current) return undefined;
+    const pre = ({ node: _node, children }: { node?: unknown; children?: ReactNode }) => <CodeBlock lang={lang}>{children}</CodeBlock>;
+    if (list.length === 0 || !open.current) return { pre };
     const wrap = (Tag: "p" | "li" | "strong" | "em" | "code" | "td") =>
       function Linked({ node: _node, children }: { node?: unknown; children?: ReactNode }) {
         return <Tag>{linkify(children, list, (id, page) => open.current?.(id, page))}</Tag>;
       };
-    return { p: wrap("p"), li: wrap("li"), strong: wrap("strong"), em: wrap("em"), code: wrap("code"), td: wrap("td") };
+    return { pre, p: wrap("p"), li: wrap("li"), strong: wrap("strong"), em: wrap("em"), code: wrap("code"), td: wrap("td") };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sig]);
+  }, [sig, lang]);
 
   useEffect(() => {
     if (!animate) return;

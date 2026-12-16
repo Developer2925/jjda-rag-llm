@@ -1,5 +1,6 @@
 import { Description, FieldError, Input, Label, ListBox, Select, Slider, TextArea, TextField } from "@heroui/react";
 import { StudioPage } from "../components/StudioPage";
+import { SkillInstall } from "../components/SkillInstall";
 import { useStudio } from "../useStudio";
 import { NARROW, useMedia } from "../useMedia";
 import { t, type Lang } from "../i18n";
@@ -54,6 +55,7 @@ export function Skills({ lang, skills, reload }: Props) {
       onSelect={s.select}
       onBack={s.deselect}
       onNew={s.startNew}
+      listActions={<SkillInstall lang={lang} reload={reload} />}
       onSave={() => {
         if (!idError && d?.name.trim()) void s.save();
       }}
