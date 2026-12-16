@@ -114,6 +114,26 @@ body {
   }
 }
 
+/* Trigger lines of the trace and sources: icon, label and chevron on one centre line, no hover pill.
+   Unlayered, so it wins over the button's own hover background; the focus ring stays. */
+.trace-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  line-height: 1rem;
+}
+.trace-trigger > span { line-height: 1rem; }
+.trace-trigger,
+.trace-trigger:hover,
+.trace-trigger[data-hovered="true"],
+.trace-trigger[data-pressed="true"],
+.trace-trigger[aria-expanded="true"] { background: transparent; }
+/* Hover: the whole line (icon, label, chevron) goes to full text colour. */
+.trace-trigger:hover,
+.trace-trigger[data-hovered="true"],
+.trace-trigger[data-pressed="true"] { color: var(--foreground); }
+.trace-trigger { transition: color 120ms ease-out; }
+
 /* Trace: the steps of a run. Rows fade in once; a running title shimmers. */
 .trace-row { animation: trace-in 160ms cubic-bezier(0.23, 1, 0.32, 1) both; }
 @keyframes trace-in { from { opacity: 0; transform: translateY(4px); } }

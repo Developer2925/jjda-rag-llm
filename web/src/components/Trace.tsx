@@ -10,6 +10,7 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
+import { ROW_TRIGGER, TRIGGER } from "./trace-style";
 import type { Citation } from "../api";
 import { totalMs, type TraceStep } from "../lib/trace";
 
@@ -85,7 +86,7 @@ function ThinkRow({ step, lang }: { step: TraceStep; lang: Lang }) {
     <li className="trace-row">
       <Disclosure isExpanded={expanded} onExpandedChange={setChosen}>
         <Disclosure.Heading>
-          <Button slot="trigger" variant="ghost" size="sm" className="-ms-2 h-8 gap-2 px-2 text-[13px] font-normal text-[var(--muted)]">
+          <Button slot="trigger" variant="ghost" size="sm" className={TRIGGER}>
             <Line step={step} lang={lang}>
               <Disclosure.Indicator />
             </Line>
@@ -120,7 +121,7 @@ function Row({ step, lang, onOpen }: { step: TraceStep; lang: Lang; onOpen: (c: 
       <li className="trace-row">
         <Disclosure>
           <Disclosure.Heading>
-            <Button slot="trigger" variant="ghost" size="sm" className="-ms-2 h-8 gap-2 px-2 text-[13px] font-normal text-[var(--muted)]">
+            <Button slot="trigger" variant="ghost" size="sm" className={TRIGGER}>
               <Line step={step} lang={lang}>
                 <Disclosure.Indicator />
               </Line>
@@ -169,11 +170,11 @@ export function TraceSummary({ steps, lang, onOpen }: { steps: TraceStep[]; lang
   return (
     <Disclosure isExpanded={open} onExpandedChange={setOpen}>
       <Disclosure.Heading>
-        <Button slot="trigger" variant="ghost" size="sm" className="-ms-2 h-8 gap-2 px-2 text-[13px] font-normal text-[var(--muted)]">
+        <Button slot="trigger" variant="ghost" size="sm" className={TRIGGER}>
           <span aria-hidden="true" className="grid size-4 place-items-center">
             {failed ? <WarningCircle size={16} className="text-[var(--danger)]" /> : <CheckCircle size={16} />}
           </span>
-          {label}
+          <span>{label}</span>
           <Disclosure.Indicator />
         </Button>
       </Disclosure.Heading>

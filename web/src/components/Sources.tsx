@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button, Disclosure } from "@heroui/react";
 import { ArrowUpRight, Files } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
+import { ROW_TRIGGER, TRIGGER } from "./trace-style";
 import type { Citation } from "../api";
 import { sourceLabel, uniqueSources } from "../lib/sources";
 
@@ -13,11 +14,11 @@ export function Sources({ citations, lang, onOpen }: { citations?: Citation[]; l
   return (
     <Disclosure isExpanded={open} onExpandedChange={setOpen}>
       <Disclosure.Heading>
-        <Button slot="trigger" variant="ghost" size="sm" className="-ms-2 h-8 gap-2 px-2 text-[13px] font-normal text-[var(--muted)]">
+        <Button slot="trigger" variant="ghost" size="sm" className={TRIGGER}>
           <span aria-hidden="true" className="grid size-4 place-items-center">
             <Files size={16} />
           </span>
-          {fmt(t(lang, list.length === 1 ? "sourcesUsedOne" : "sourcesUsed"), { n: list.length })}
+          <span>{fmt(t(lang, list.length === 1 ? "sourcesUsedOne" : "sourcesUsed"), { n: list.length })}</span>
           <Disclosure.Indicator />
         </Button>
       </Disclosure.Heading>
@@ -28,7 +29,7 @@ export function Sources({ citations, lang, onOpen }: { citations?: Citation[]; l
               key={i}
               variant="ghost"
               size="sm"
-              className="h-8 max-w-full justify-start gap-2 px-2 text-[13px] font-normal text-[var(--muted)]"
+              className={ROW_TRIGGER}
               onPress={() => onOpen(c)}
             >
               <span className="min-w-0 truncate">{sourceLabel(c)}</span>
