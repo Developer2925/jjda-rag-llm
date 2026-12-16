@@ -586,7 +586,7 @@ if view == "chat":
                         )
                     )
                 prompt_messages = mdb.build_prompt_messages(
-                    history, hits, skill=skill, follow_up=user_turns > 1
+                    history, hits, skill=skill, follow_up=user_turns > 1, model=model_used
                 )
                 try:
                     assistant_text = mdb.call_ollama(

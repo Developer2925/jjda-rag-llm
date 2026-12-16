@@ -192,7 +192,24 @@ class FakeMDB:
         self.chat_text[session_id] = text.strip()
         return self.chat_text[session_id]
 
-    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None, attachments=None, kind="rag"):
+    CTX_CHOICES = (4096, 8192, 16384)
+    model_ctx = {}
+
+    def set_model_num_ctx(self, model, value):
+        if model not in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"):
+            raise ValueError("unknown model")
+        if value is not None and (type(value) is not int or value not in self.CTX_CHOICES):
+            raise ValueError("unsupported context window")
+        if value is None:
+            self.model_ctx.pop(model, None)
+        else:
+            self.model_ctx[model] = value
+
+    def all_model_ctx(self):
+        return {m: self.model_ctx.get(m, 8192) for m in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b")}
+
+    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None, attachments=None, kind="rag", model=None):
+        self.prompt_model = model
         self.prompt_kind = kind
         self.prompt_summary = summary
         self.prompt_attachments = attachments
@@ -1556,6 +1573,34 @@ def _():
     assert not (server.PALETTE_DIR / "sea.css").exists()
     assert client.delete("/api/palettes/sea", headers=ORIGIN).status_code == 404
     assert client.delete("/api/palettes/clay", headers=ORIGIN).status_code == 400
+
+
+@check("z25. Per-model context window: PUT validates model and value, status lists them, the chat prompt is built for the chosen model")
+def _():
+    server, client = fresh_client()
+    server.mdb.model_ctx = {}
+    url = "/api/settings/model-ctx"
+    status = client.get("/api/status").json()
+    assert status["model_ctx"] == {"qwen3:8b": 8192, "qwen2.5:7b": 8192, "qwen2.5-coder:7b": 8192}, status
+    assert status["ctx_choices"] == [4096, 8192, 16384], status
+    ok = client.put(url, json={"model": "qwen2.5-coder:7b", "num_ctx": 16384}, headers=ORIGIN)
+    assert ok.status_code == 200 and ok.json()["model_ctx"]["qwen2.5-coder:7b"] == 16384, ok.text
+    assert client.get("/api/status").json()["model_ctx"]["qwen2.5-coder:7b"] == 16384
+    assert client.get("/api/status").json()["model_ctx"]["qwen3:8b"] == 8192, "other models are untouched"
+    reset = client.put(url, json={"model": "qwen2.5-coder:7b", "num_ctx": None}, headers=ORIGIN)
+    assert reset.status_code == 200 and reset.json()["model_ctx"]["qwen2.5-coder:7b"] == 8192
+    for bad in ({"model": "qwen3:8b", "num_ctx": 32768}, {"model": "qwen3:8b", "num_ctx": "8192"}, {"model": "qwen3:8b", "num_ctx": True},
+                {"model": "qwen3:8b", "num_ctx": 0}, {"model": "llama3:8b", "num_ctx": 4096}, {"model": "", "num_ctx": 4096},
+                {"model": 5, "num_ctx": 4096}, {"num_ctx": 4096}, {"model": "qwen3:8b"}, {}):
+        r = client.put(url, json=bad, headers=ORIGIN)
+        assert r.status_code == 400, (bad, r.status_code, r.text)
+    assert server.mdb.model_ctx == {}, "refused requests change nothing"
+    assert client.put(url, content=b"x", headers=ORIGIN).status_code == 400
+    assert client.put(url, json={"model": "qwen3:8b", "num_ctx": 4096}).status_code == 403, "needs Origin and X-JJDA"
+    assert client.get(url).status_code in (404, 405), "PUT only"
+    client.put(url, json={"model": "qwen3:8b", "num_ctx": 4096}, headers=ORIGIN)
+    r = client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b"}, headers=ORIGIN)
+    assert r.status_code == 200 and server.mdb.prompt_model == "qwen3:8b", getattr(server.mdb, "prompt_model", None)
 
 
 def main():

@@ -38,6 +38,7 @@ DB_PATH = BASE_DIR / "chat_sessions.db"
 
 NUM_CTX = 8192
 MAX_NUM_CTX = 16384
+CTX_CHOICES = (4096, 8192, 16384)  # what Settings offers per model; the largest is the cap
 ANSWER_RESERVE = 1500
 NUM_PREDICT = 1500
 KEEP_ALIVE = "5m"
@@ -115,6 +116,35 @@ def clamp_num_ctx(v: Any) -> int:
     except (TypeError, ValueError):
         value = NUM_CTX
     return max(512, min(value, MAX_NUM_CTX))
+
+
+def _known_models() -> List[str]:
+    return list(dict.fromkeys(MODEL_CHOICES + CHAT_MODELS))
+
+
+def model_num_ctx(model: Optional[str]) -> int:
+    """The context window to use for `model`: the user's choice for it, else NUM_CTX.
+    A stored value that is not one of CTX_CHOICES (a damaged or hand-edited row) is ignored."""
+    stored = get_setting(f"num_ctx:{model}") if model in _known_models() else None
+    return int(stored) if stored in {str(c) for c in CTX_CHOICES} else NUM_CTX
+
+
+def set_model_num_ctx(model: Any, value: Any) -> None:
+    """Remember a window for a known model; None goes back to the default. Raises ValueError for
+    an unknown model or a value outside CTX_CHOICES, so nothing else can reach the settings table."""
+    if not isinstance(model, str) or model not in _known_models():
+        raise ValueError("unknown model")
+    if value is None:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM app_settings WHERE key = ?", (f"num_ctx:{model}",))
+        return
+    if type(value) is not int or value not in CTX_CHOICES:
+        raise ValueError("unsupported context window")
+    set_setting(f"num_ctx:{model}", str(value))
+
+
+def all_model_ctx() -> Dict[str, int]:
+    return {m: model_num_ctx(m) for m in _known_models()}
 
 
 def fit_to_budget(
@@ -701,6 +731,7 @@ def build_prompt_messages(
     instructions: Optional[Dict[str, str]] = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
     kind: str = "rag",
+    model: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     """System + skill + summary + anchor turn + last 4 messages + grounded passages.
 
@@ -757,6 +788,7 @@ def build_prompt_messages(
     fitted = fit_to_budget(
         system_text, anchor_text, window, list(passages or []),
         reserve=ANSWER_RESERVE + estimate_tokens(tail) + estimate_tokens(attach_text),
+        num_ctx=model_num_ctx(model),
     )
 
     system_content = fitted["system_text"]
@@ -816,7 +848,7 @@ def build_chat_payload(
         ],
         "stream": False,
         "options": {
-            "num_ctx": clamp_num_ctx(NUM_CTX),
+            "num_ctx": clamp_num_ctx(model_num_ctx(model)),
             "temperature": float(temperature),
             "num_predict": int(num_predict),
         },
@@ -1423,7 +1455,7 @@ def compact_session(session_id: str, model: str) -> Dict[str, Any]:
     if len(fresh) < COMPACT_MIN_MESSAGES:
         return {"compacted": False, "reason": "too_short"}
 
-    budget = max(500, clamp_num_ctx(NUM_CTX) - ANSWER_RESERVE - estimate_tokens(COMPACT_PROMPT) - 800)
+    budget = max(500, clamp_num_ctx(model_num_ctx(model)) - ANSWER_RESERVE - estimate_tokens(COMPACT_PROMPT) - 800)
     lines = []
     if previous:
         lines.append("【これまでの要約】\n" + _clip(previous["text"], COMPACT_MAX_CHARS))
@@ -1577,13 +1609,13 @@ def _performance(assistants: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _context_now(
-    session_id: str, rows: List[Dict[str, Any]], last_counted: Optional[Dict[str, Any]]
+    session_id: str, rows: List[Dict[str, Any]], last_counted: Optional[Dict[str, Any]], model: Optional[str] = None
 ) -> Dict[str, Any]:
     """Tokens the chat carries now. Measured from the last answer, except right after a
     compaction, when the next prompt is smaller than that answer was: then it is estimated."""
     info = get_summary(session_id)
     if info and (last_counted is None or str(info.get("at") or "") >= str(last_counted["created_at"])):
-        prompt = build_prompt_messages(rows, [], follow_up=True, summary=info)
+        prompt = build_prompt_messages(rows, [], follow_up=True, summary=info, model=model)
         return {"context_used": sum(estimate_tokens(m["content"]) for m in prompt), "context_estimated": True}
     if last_counted:
         used = int(last_counted["prompt_tokens"]) + int(last_counted.get("completion_tokens") or 0)
@@ -1617,6 +1649,7 @@ def session_details(session_id: str) -> Optional[Dict[str, Any]]:
         tokens["total"] = tokens["input"] + tokens["output"]
     last = assistants[-1] if assistants else None
     last_counted = counted[-1] if counted else None
+    last_model = (last or {}).get("model_used")
     skill_id, agent_id = _mode_parts(last.get("mode_used") if last else None)
 
     best: Dict[Tuple[Any, Any, Any], Dict[str, Any]] = {}
@@ -1643,8 +1676,8 @@ def session_details(session_id: str) -> Optional[Dict[str, Any]]:
         "model": (last or {}).get("model_used"),
         "skill_id": skill_id,
         "agent_id": agent_id,
-        "context_limit": clamp_num_ctx(NUM_CTX),
-        **_context_now(session_id, rows, last_counted),
+        "context_limit": clamp_num_ctx(model_num_ctx(last_model)),
+        **_context_now(session_id, rows, last_counted, last_model),
         "tokens": tokens,
         "compaction": _compaction_info(session_id, rows),
         "instructions": {

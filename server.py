@@ -274,7 +274,9 @@ async def api_status(request: Request):
             "recommended": mdb.RAG_RECOMMENDED,
             "thinking": [m for m in mdb.THINKING_MODELS if m in installed],
             "count": count,
-            "context_limit": mdb.clamp_num_ctx(mdb.NUM_CTX),
+            "context_limit": mdb.clamp_num_ctx(mdb.NUM_CTX),  # the default; each model's own is in model_ctx
+            "model_ctx": await run_in_threadpool(mdb.all_model_ctx),
+            "ctx_choices": list(mdb.CTX_CHOICES),
             "ocr_enabled": rag.ocr_enabled(),
             "ocr_forced": rag.ocr_forced(),
         }
@@ -550,6 +552,19 @@ async def settings_ocr(request: Request):
     await run_in_threadpool(mdb.set_setting, "ocr", "1" if enabled else "0")
     rag.set_ocr_setting(enabled)
     return JSONResponse({"ocr_enabled": rag.ocr_enabled(), "ocr_forced": rag.ocr_forced()})
+
+
+async def settings_model_ctx(request: Request):
+    """Set one model's context window (null = back to the default). The model must be a known one and the
+    value one of mdb.CTX_CHOICES, so the setting can neither grow past the 16k cap nor name an arbitrary key."""
+    data = await _json(request)
+    if data is None or "model" not in data or "num_ctx" not in data:
+        return _bad("bad_json")
+    try:
+        await run_in_threadpool(mdb.set_model_num_ctx, data["model"], data["num_ctx"])
+    except ValueError as exc:
+        return _bad("bad_model" if "model" in str(exc) else "bad_ctx")
+    return JSONResponse({"model_ctx": await run_in_threadpool(mdb.all_model_ctx)})
 
 
 async def _instructions_body(request: Request) -> Optional[Tuple[str, Optional[str]]]:
@@ -1068,7 +1083,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             prompt = await run_in_threadpool(
                 mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1,
                 summary=summary, instructions=instructions, attachments=attach_chunks,
-                kind=kind,
+                kind=kind, model=model,
             )
             deep_args = {"think": True, "num_predict": mdb.THINK_NUM_PREDICT} if deep else {}
             if deep:  # the model's thinking streams to the screen while it works
@@ -1426,6 +1441,7 @@ routes = [
     Route("/api/storage/download", storage_download, methods=["GET"]),
     Route("/api/instructions", instructions_global, methods=["GET", "PUT"]),
     Route("/api/settings/ocr", settings_ocr, methods=["PUT"]),
+    Route("/api/settings/model-ctx", settings_model_ctx, methods=["PUT"]),
     Route("/api/palette/repair", palette_repair, methods=["POST"]),
     Route("/api/palettes", palettes_list, methods=["GET"]),
     Route("/api/palettes/{palette_id}", palettes_item, methods=["PUT", "DELETE"]),

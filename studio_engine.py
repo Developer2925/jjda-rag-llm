@@ -649,7 +649,7 @@ def run_agent(
                         entry["error"] = f"検索失敗: {exc}"
                 prompt = build_prompt_messages(
                     messages, passages, skill=skill, follow_up=False, instructions=instructions,
-                    attachments=attachments,
+                    attachments=attachments, model=model,
                 )
                 draft = call_ollama(model, prompt, temperature=0.0, timeout=300)
                 entry["skill_id"] = skill["skill_id"]

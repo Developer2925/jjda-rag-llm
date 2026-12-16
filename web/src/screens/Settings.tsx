@@ -13,7 +13,7 @@ import {
 } from "@heroui/react";
 import { Desktop, Moon, Sun } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
-import { getInstructions, putInstructions, setOcr, type Rules, type Status } from "../api";
+import { getInstructions, putInstructions, setModelCtx, setOcr, type Rules, type Status } from "../api";
 import { InstructionsEditor } from "../components/InstructionsEditor";
 import { StoragePanel } from "../components/StoragePanel";
 import type { ThemeMode } from "../components/Sidebar";
@@ -107,6 +107,16 @@ export function Settings({
     }
     setOcrAsk(false);
   };
+  const changeCtx = async (model: string, numCtx: number) => {
+    try {
+      await setModelCtx(model, numCtx);
+      onStatusChange();
+    } catch {
+      toast(t(lang, "ctxFailed"), { timeout: 4000 });
+    }
+  };
+  const ctxModels = status?.chat_models?.length ? status.chat_models : (status?.models ?? []);
+  const ctxChoices = status?.ctx_choices ?? [4096, 8192, 16384];
   const sections: [Section, string][] = [
     ["general", t(lang, "setGeneral")],
     ["instructions", t(lang, "setInstructions")],
@@ -263,9 +273,47 @@ export function Settings({
                 <Row label={t(lang, "setInstalled")}>
                   {status?.models?.length ? status.models.map((m) => <p key={m}>{mono(m)}</p>) : "–"}
                 </Row>
-                <Row label={t(lang, "setCtx")} help={t(lang, "setCtxHelp")}>
-                  {mono(status?.context_limit?.toLocaleString("en-US") ?? "–")}
-                </Row>
+                <div className="pt-5">
+                  <p className="text-[15px] font-medium">{t(lang, "setCtx")}</p>
+                  <p className="mt-1 text-[13px] leading-5 text-[var(--muted)]">{t(lang, "setCtxHelp")}</p>
+                  <p className="mt-1 text-[13px] leading-5 text-[var(--muted)]">{t(lang, "setCtxCost")}</p>
+                </div>
+                {ctxModels.map((m) => {
+                  const current = status?.model_ctx?.[m] ?? status?.context_limit ?? 8192;
+                  const def = status?.context_limit ?? 8192;
+                  return (
+                    <Row key={m} label={m}>
+                      <Select
+                        variant="secondary"
+                        aria-label={`${t(lang, "setCtx")}: ${m}`}
+                        selectedKey={String(current)}
+                        onSelectionChange={(key) => void changeCtx(m, Number(key))}
+                        className="w-44 max-w-full"
+                      >
+                        <Select.Trigger>
+                          <Select.Value />
+                          <Select.Indicator />
+                        </Select.Trigger>
+                        <Select.Popover>
+                          <ListBox>
+                            {ctxChoices.map((n) => (
+                              <ListBox.Item key={n} id={String(n)} textValue={n.toLocaleString("en-US")}>
+                                <span className="flex items-center gap-2">
+                                  {n.toLocaleString("en-US")}
+                                  {n === def ? (
+                                    <Chip size="sm" variant="soft">
+                                      <Chip.Label>{t(lang, "setCtxDefault")}</Chip.Label>
+                                    </Chip>
+                                  ) : null}
+                                </span>
+                              </ListBox.Item>
+                            ))}
+                          </ListBox>
+                        </Select.Popover>
+                      </Select>
+                    </Row>
+                  );
+                })}
                 <Row label={t(lang, "setEmbed")} help={t(lang, "setEmbedHelp")}>
                   {t(lang, "setEmbedValue")}
                 </Row>
