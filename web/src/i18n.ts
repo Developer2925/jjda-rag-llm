@@ -240,6 +240,10 @@ const en = {
   setChats: "Saved chats",
   setAboutApp: "JJDA Assist",
   setAboutHelp: "Local decision support for dental incident reports. Not a diagnosis.",
+  msgCopy: "Copy",
+  msgEdit: "Edit message",
+  msgResend: "Resend",
+  msgEditHelp: "Sending replaces this request and its answer.",
 } as const;
 
 type Key = keyof typeof en;
@@ -483,6 +487,10 @@ const ja: Record<Key, string> = {
   setChats: "保存済みチャット",
   setAboutApp: "JJDA Assist",
   setAboutHelp: "歯科インシデント報告のためのローカル意思決定支援。診断ではありません。",
+  msgCopy: "コピー",
+  msgEdit: "メッセージを編集",
+  msgResend: "再送信",
+  msgEditHelp: "送信すると、この依頼と回答が置き換わります。",
 };
 
 const table: Record<Lang, Record<Key, string>> = { en, ja };

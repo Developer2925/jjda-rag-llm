@@ -376,6 +376,7 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
     skill_id = data.get("skill_id") or None
     agent_id = data.get("agent_id") or None
     session_id = data.get("session_id") or None
+    replace_last = data.get("replace_last") is True
     usage = mdb.begin_usage()  # token counts of this turn, filled by call_ollama in worker threads
     started = time.perf_counter()
     outcome = "ok"
@@ -392,6 +393,9 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
     clean = await run_in_threadpool(mdb.scrub_pii, text)
     if not session_id:
         session_id = await run_in_threadpool(mdb.create_session, clean[:40] or "New chat", "patient")
+    if replace_last and data.get("session_id"):
+        # Edit or resend of the latest request: the old request and its answer go first.
+        await run_in_threadpool(mdb.drop_last_turn, session_id)
     await run_in_threadpool(mdb.append_message, session_id, "user", clean)
     history = await run_in_threadpool(mdb.get_messages, session_id)
     user_turns = len([m for m in history if m.get("role") == "user"])

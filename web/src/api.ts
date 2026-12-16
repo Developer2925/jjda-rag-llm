@@ -227,6 +227,8 @@ export type ChatPayload = {
   skill_id?: string | null;
   agent_id?: string | null;
   session_id?: string | null;
+  /** Replace the latest request and its answer (edit or resend). */
+  replace_last?: boolean;
 };
 
 export const chat = (payload: ChatPayload, onEvent: (e: SseEvent) => void) =>

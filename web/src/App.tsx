@@ -217,7 +217,7 @@ export default function App() {
               chat={chat.state}
               title={title}
               skillName={skillName}
-              onSend={(text) => void chat.send(text, chat.state.skillId, chat.state.model)}
+              onSend={(text, replace) => void chat.send(text, chat.state.skillId, chat.state.model, replace)}
               onOpenLibrary={() => go("library")}
               panelOpen={panelOpen}
               onPanel={setPanelOpen}

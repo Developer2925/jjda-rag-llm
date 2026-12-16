@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Chip, Skeleton, Spinner, Surface } from "@heroui/react";
+import { Alert, Button, Chip, Skeleton, Spinner } from "@heroui/react";
 import { FilePdf, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import ReactMarkdown from "react-markdown";
 import { Composer } from "../components/Composer";
@@ -9,13 +9,14 @@ import type { Citation } from "../api";
 import type { ChatState } from "../useChat";
 import { Scroll } from "../components/Scroll";
 import { SessionPanel } from "../components/SessionPanel";
+import { AnswerActions, UserMessage } from "../components/MessageBubble";
 
 type Props = {
   lang: Lang;
   chat: ChatState;
   title: string;
   skillName: string | null;
-  onSend: (text: string) => void;
+  onSend: (text: string, replaceLast?: boolean) => void;
   onOpenLibrary: () => void;
   panelOpen: boolean;
   onPanel: (open: boolean) => void;
@@ -40,6 +41,7 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, pane
   const [active, setActive] = useState<Citation | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const elapsed = useElapsed(chat.startedAt);
+  const lastUser = chat.messages.map((m) => m.role).lastIndexOf("user");
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
@@ -83,16 +85,16 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, pane
         <div className="mx-auto flex w-full max-w-[720px] flex-col gap-8 pb-6 pt-2">
           {chat.messages.map((m, index) =>
             m.role === "user" ? (
-              <div key={index} className="flex justify-end">
-                <Surface
-                  variant="tertiary"
-                  className="max-w-[85%] whitespace-pre-wrap rounded-[14px] px-4 py-3 text-[15px] leading-[26px]"
-                >
-                  {m.content}
-                </Surface>
-              </div>
+              <UserMessage
+                key={index}
+                lang={lang}
+                text={m.content}
+                isLast={index === lastUser}
+                busy={chat.busy}
+                onResend={(text) => onSend(text, true)}
+              />
             ) : (
-              <section key={index} className="flex flex-col gap-3">
+              <section key={index} className="group flex flex-col gap-3">
                 <div className="flex items-center gap-2 text-[13px] font-medium">
                   <Sparkle size={16} className="text-[var(--accent)]" />
                   {t(lang, "assistant")}
@@ -120,6 +122,7 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, pane
                     ))}
                   </div>
                 ) : null}
+                <AnswerActions lang={lang} text={m.content} />
               </section>
             ),
           )}

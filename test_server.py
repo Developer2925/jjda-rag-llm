@@ -118,6 +118,10 @@ class FakeMDB:
         self.usage = {"prompt": 700, "completion": 30, "load_ns": 0, "prompt_ns": 0, "eval_ns": 0, "calls": 1}
         return self.usage
 
+    def drop_last_turn(self, session_id):
+        self.dropped = getattr(self, "dropped", []) + [session_id]
+        return 2
+
     def build_turn_metrics(self, usage, total_s, outcome, **kw):
         self.metrics_args = {"outcome": outcome, "total_s": total_s, **kw}
         return {"outcome": outcome, "hits": kw.get("hit_count", 0)}
@@ -690,6 +694,30 @@ def _():
     args = server.mdb.metrics_args
     assert args["outcome"] == "no_sources" and args.get("hit_count", 0) == 0 and args.get("generation_s") is None, args
     assert seen[-1] is not None, seen
+
+
+@check("y3. replace_last drops the previous turn before the new message is stored; otherwise nothing is dropped")
+def _():
+    server, client = fresh_client()
+    import uuid
+
+    order = []
+    real_drop, real_append = server.mdb.drop_last_turn, server.mdb.append_message
+    server.mdb.drop_last_turn = lambda sid: (order.append("drop"), real_drop(sid))[1]
+    server.mdb.append_message = lambda sid, role, content, **kw: (order.append(role), real_append(sid, role, content, **kw))[1]
+    sid = str(uuid.uuid4())
+    client.post("/api/chat", json={"text": "a", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert order[0] == "user" and "drop" not in order, order
+    order.clear()
+    client.post("/api/chat", json={"text": "b", "model": "qwen3:8b", "session_id": sid, "replace_last": True}, headers=ORIGIN)
+    assert order[:2] == ["drop", "user"], order
+    order.clear()
+    for junk in ("true", 1, "yes", None):  # only the JSON boolean true counts
+        client.post("/api/chat", json={"text": "c", "model": "qwen3:8b", "session_id": sid, "replace_last": junk}, headers=ORIGIN)
+    assert "drop" not in order, order
+    order.clear()
+    client.post("/api/chat", json={"text": "d", "model": "qwen3:8b", "replace_last": True}, headers=ORIGIN)  # no session yet
+    assert "drop" not in order, order
 
 
 @check("z. /api/status reports the context limit; startup creates the DB schema")

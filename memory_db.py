@@ -589,6 +589,21 @@ def append_message(
         return int(cursor.lastrowid or 0)
 
 
+def drop_last_turn(session_id: str) -> int:
+    """Delete the newest user message and every message after it. Returns how many went."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(id) AS id FROM messages WHERE session_id = ? AND role = 'user'",
+            (session_id,),
+        ).fetchone()
+        if not row or row["id"] is None:
+            return 0
+        cursor = conn.execute(
+            "DELETE FROM messages WHERE session_id = ? AND id >= ?", (session_id, row["id"])
+        )
+        return int(cursor.rowcount or 0)
+
+
 def _load_metrics(raw: Optional[str]) -> Optional[Dict[str, Any]]:
     """Metrics are our own JSON object; anything else reads as "not measured"."""
     try:

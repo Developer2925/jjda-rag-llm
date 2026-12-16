@@ -301,6 +301,24 @@ def _():
     assert mdb.session_details(sid)["summary"]["turns_measured"] == 0
 
 
+@check("m. drop_last_turn removes the last user message and everything after it, nothing else")
+def _():
+    sid = seed()  # user, assistant, user, assistant
+    assert mdb.drop_last_turn(sid) == 2
+    rows = mdb.get_messages(sid)
+    assert [r["role"] for r in rows] == ["user", "assistant"], rows
+    assert rows[1]["content"].startswith("1. 分類"), rows[1]
+    assert mdb.drop_last_turn(sid) == 2 and mdb.get_messages(sid) == []
+    assert mdb.drop_last_turn(sid) == 0                                   # nothing left
+    assert mdb.drop_last_turn("00000000-0000-4000-8000-000000000000") == 0  # unknown session
+    other = seed()
+    mdb.drop_last_turn(sid)
+    assert len(mdb.get_messages(other)) == 4                               # other sessions untouched
+    lone = mdb.create_session("lone", "patient")
+    mdb.append_message(lone, "user", "q")                                  # user message with no answer yet
+    assert mdb.drop_last_turn(lone) == 1
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()
