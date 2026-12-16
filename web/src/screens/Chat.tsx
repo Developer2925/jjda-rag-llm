@@ -22,6 +22,7 @@ import { TraceList, TraceSummary } from "../components/Trace";
 import { Sources } from "../components/Sources";
 import { Checkpoint } from "../components/Checkpoint";
 import { CompactionNotice } from "../components/CompactionNotice";
+import { SummaryNotice } from "../components/SummaryNotice";
 import { useAttachments } from "../useAttachments";
 
 type Props = {
@@ -45,6 +46,7 @@ type Props = {
   onEffort?: (effort: Effort) => void;
   onModel: (name: string) => void;
   onCompact: () => void;
+  onSummarize: (attachmentId: number, name: string) => void;
   onOpenLibrary: () => void;
   panelOpen: boolean;
   onPanel: (open: boolean) => void;
@@ -75,7 +77,7 @@ function ChatInstructions({ lang, sessionId }: { lang: Lang; sessionId: string }
 }
 
 export function Chat({
-  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoPct, autoRange, onAutoPct, models, recommended, thinking, effort, onEffort, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
+  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoPct, autoRange, onAutoPct, models, recommended, thinking, effort, onEffort, onModel, onCompact, onSummarize, onOpenLibrary, panelOpen, onPanel,
 }: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
@@ -116,6 +118,14 @@ export function Chat({
     } catch {
       if (seq === previewSeq.current) setPreview({ name: item.name, failed: true });
     }
+  };
+  const summarizeFile = () => {
+    const aid = preview?.attachmentId;
+    if (aid === undefined || chat.busy) return;
+    const name = preview?.name ?? "";
+    previewSeq.current += 1;
+    setPreview(null); // the progress shows in the chat; on a narrow screen the panel would cover it
+    onSummarize(aid, name);
   };
   const [rerunning, setRerunning] = useState(false);
   const rerunOcr = async () => {
@@ -288,11 +298,15 @@ export function Chat({
             <CompactionNotice lang={lang} run={chat.compaction} model={chat.model} elapsed={elapsed} />
           ) : null}
 
-          {chat.stage === "compacting" && chat.stopping ? (
+          {chat.summary ? (
+            <SummaryNotice lang={lang} run={chat.summary} model={chat.model} elapsed={elapsed} />
+          ) : null}
+
+          {(chat.stage === "compacting" || chat.stage === "summarizing") && chat.stopping ? (
             <p className="text-[12px] text-[var(--muted)]">{t(lang, "stopping")}</p>
           ) : null}
 
-          {chat.busy && chat.stage !== "compacting" ? (
+          {chat.busy && chat.stage !== "compacting" && chat.stage !== "summarizing" ? (
             <section className="flex flex-col gap-3" aria-live="polite">
               <div className="flex items-center gap-2 text-[13px] font-medium">
                 <Sparkle size={16} className="text-[var(--accent)]" />
@@ -397,6 +411,8 @@ export function Chat({
         narrow={narrow}
         onRerun={() => void rerunOcr()}
         rerunning={rerunning}
+        onSummarize={summarizeFile}
+        summarizeBusy={chat.busy}
         onClose={() => {
           previewSeq.current += 1;
           setPreview(null);

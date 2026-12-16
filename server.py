@@ -757,6 +757,58 @@ async def attachment_reocr(request: Request):
     )
 
 
+async def attachment_summary(request: Request):
+    """Summarize one kept file in parts and store the result as a chat turn. Streams progress (SSE).
+    Heavy and slow (a model call per part): holds HEAVY_LOCK like a chat turn and Stop cancels it."""
+    global ACTIVE_RUN
+    session_id = request.path_params["session_id"]
+    raw = request.path_params["attachment_id"]
+    if not _valid_session_id(session_id) or not raw.isdigit() or len(raw) > 9:
+        return _bad("bad_id")
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    attachment_id = int(raw)
+    model = str(data.get("model") or mdb.DEFAULT_MODEL)
+    if model not in mdb.MODEL_CHOICES:
+        model = mdb.DEFAULT_MODEL
+    lang = data.get("lang") if data.get("lang") in mdb.SUMMARY_LANGS else "ja"
+    run_id = _run_id(data.get("run_id"))
+    if await run_in_threadpool(mdb.get_attachment, session_id, attachment_id) is None:
+        return _bad("not_found", 404)
+    if not HEAVY_LOCK.acquire(blocking=False):
+        return _bad("busy", 409)
+
+    async def guarded():
+        global ACTIVE_RUN
+        token = mdb.begin_cancel()
+        token.run_id = run_id
+        ACTIVE_RUN = token
+        try:
+            yield _sse("status", {"stage": "starting"})
+            async for event in _async_events(mdb.summarize_attachment(session_id, attachment_id, model, lang)):
+                if event.get("status") == "progress":
+                    yield _sse("progress", {k: v for k, v in event.items() if k != "status"})
+                elif event.get("status") == "done":
+                    yield _sse("done", {k: v for k, v in event.items() if k != "status"})
+        except mdb.RunCancelled:
+            yield _sse("stopped", {})
+        except mdb.SummaryError as exc:
+            yield _sse("error", {"code": exc.code})
+        except mdb.OllamaError:
+            LOG.exception("summary: ollama failed")
+            yield _sse("error", {"code": "model_unavailable"})
+        except Exception:  # noqa: BLE001
+            LOG.exception("summary failed")
+            yield _sse("error", {"code": "summary_failed"})
+        finally:
+            token.cancel()  # a dropped connection must not leave the worker thread generating
+            if ACTIVE_RUN is token:
+                ACTIVE_RUN = None
+
+    return LockedStream(guarded(), media_type="text/event-stream")
+
+
 async def attachment_page(request: Request):
     """The preview picture (JPEG) of one page of an attached file."""
     session_id = request.path_params["session_id"]
@@ -1491,6 +1543,7 @@ routes = [
     Route("/api/sessions/{session_id}/attachments/{attachment_id}", attachment_item, methods=["GET", "DELETE"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}/page/{page}", attachment_page, methods=["GET"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}/ocr", attachment_reocr, methods=["POST"]),
+    Route("/api/sessions/{session_id}/attachments/{attachment_id}/summary", attachment_summary, methods=["POST"]),
     Route("/api/storage", storage_list, methods=["GET"]),
     Route("/api/storage/delete", storage_delete, methods=["POST"]),
     Route("/api/storage/download", storage_download, methods=["GET"]),

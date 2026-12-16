@@ -166,7 +166,7 @@ def _():
         return None
 
     assert code("a.pdf", b"") == "empty_file"
-    assert code("a.pdf", text_pdf(pages=att.MAX_ATTACH_PAGES + 1)) == "too_many_pages"
+    assert code("a.pdf", text_pdf(pages=att.MAX_TEXT_PAGES + 1)) == "too_many_pages"
     assert code("a.pdf", text_pdf(size=(4000, 4000))) == "page_too_large"
     assert code("a.pdf", b"%PDF-1.4\nnot really") == "bad_file"
     assert code("a.png", b"\x89PNG\r\n\x1a\ngarbage") == "bad_file"
@@ -742,6 +742,31 @@ def _():
         OCR["on"] = False
     off = client.post(run, headers=ORIGIN)
     assert off.status_code == 409 and off.json() == {"error": "ocr_disabled"}
+
+
+@check("y  page limit: a text file may have 60 pages, a scan only 20")
+def _():
+    assert att.MAX_ATTACH_PAGES == 20 and att.MAX_TEXT_PAGES == 60
+    OCR["on"] = True
+    try:
+        big_text = att.extract("n.pdf", text_pdf(pages=55))
+        assert big_text["method"] == "text" and len(big_text["pages"]) == 55
+        assert len(big_text["images"]) == 55
+        out = io.BytesIO()
+        frames = [Image.new("RGB", (400, 560), "white") for _ in range(att.MAX_ATTACH_PAGES + 1)]
+        frames[0].save(out, "PDF", save_all=True, append_images=frames[1:], resolution=100.0)
+        before = len(OCR_CALLS)
+        try:
+            att.extract("scan.pdf", out.getvalue())
+            raise AssertionError("21-page scan accepted")
+        except att.AttachmentError as exc:
+            assert exc.code == "too_many_pages" and exc.status == 413
+        assert len(OCR_CALLS) == before, "refused only after reading it"
+        ok = io.BytesIO()
+        frames[0].save(ok, "PDF", save_all=True, append_images=frames[1:att.MAX_ATTACH_PAGES], resolution=100.0)
+        assert att.extract("scan.pdf", ok.getvalue())["method"] == "ocr"
+    finally:
+        OCR["on"] = False
 
 
 def main():

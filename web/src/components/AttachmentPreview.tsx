@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Button, Chip, Drawer, Modal, Spinner } from "@heroui/react";
-import { ArrowsClockwise, FileText } from "@phosphor-icons/react";
+import { ArrowsClockwise, FileText, ListBullets } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
 import { attachmentPageUrl } from "../api";
 
@@ -31,6 +31,9 @@ type Props = {
   /** Read the shown file again with OCR (only offered for files that were read by OCR). */
   onRerun?: () => void;
   rerunning?: boolean;
+  /** Summarize the shown file into the chat. `summarizeBusy`: the chat is working, so it cannot start now. */
+  onSummarize?: () => void;
+  summarizeBusy?: boolean;
 };
 
 function Content({
@@ -38,11 +41,15 @@ function Content({
   target,
   onRerun,
   rerunning,
+  onSummarize,
+  summarizeBusy,
 }: {
   lang: Lang;
   target: PreviewTarget;
   onRerun?: () => void;
   rerunning?: boolean;
+  onSummarize?: () => void;
+  summarizeBusy?: boolean;
 }) {
   const ready = target.pages !== undefined;
   useEffect(() => {
@@ -88,6 +95,15 @@ function Content({
           {pictured.size === 0 && (target.pages ?? []).length > 0 ? (
             <p className="text-[12px] text-[var(--muted)]">{t(lang, "attachNoPicture")}</p>
           ) : null}
+          {target.attachmentId !== undefined && onSummarize ? (
+            <div className="flex flex-col gap-1">
+              <Button size="sm" variant="secondary" className="self-start" isDisabled={summarizeBusy} onPress={onSummarize}>
+                <ListBullets size={14} />
+                {t(lang, "attachSummarize")}
+              </Button>
+              <p className="text-[12px] text-[var(--muted)]">{t(lang, "attachSummarizeNote")}</p>
+            </div>
+          ) : null}
           {target.method === "ocr" && target.attachmentId !== undefined && onRerun ? (
             <div className="flex flex-col gap-1">
               <Button size="sm" variant="secondary" className="self-start" isPending={rerunning} onPress={onRerun}>
@@ -121,7 +137,7 @@ function Content({
 }
 
 /** Right panel on desktop, a modal on mobile. */
-export function AttachmentPreview({ lang, target, narrow, onClose, onRerun, rerunning }: Props) {
+export function AttachmentPreview({ lang, target, narrow, onClose, onRerun, rerunning, onSummarize, summarizeBusy }: Props) {
   const onOpenChange = (open: boolean) => {
     if (!open) onClose();
   };
@@ -136,7 +152,7 @@ export function AttachmentPreview({ lang, target, narrow, onClose, onRerun, reru
             <Modal.Header>
               <Modal.Heading>{title}</Modal.Heading>
             </Modal.Header>
-            <Modal.Body>{target ? <Content lang={lang} target={target} onRerun={onRerun} rerunning={rerunning} /> : null}</Modal.Body>
+            <Modal.Body>{target ? <Content lang={lang} target={target} onRerun={onRerun} rerunning={rerunning} onSummarize={onSummarize} summarizeBusy={summarizeBusy} /> : null}</Modal.Body>
             <Modal.Footer>
               <Button slot="close" variant="secondary" className="w-full">
                 {t(lang, "close")}
@@ -156,7 +172,7 @@ export function AttachmentPreview({ lang, target, narrow, onClose, onRerun, reru
           <Drawer.Header>
             <Drawer.Heading>{title}</Drawer.Heading>
           </Drawer.Header>
-          <Drawer.Body>{target ? <Content lang={lang} target={target} onRerun={onRerun} rerunning={rerunning} /> : null}</Drawer.Body>
+          <Drawer.Body>{target ? <Content lang={lang} target={target} onRerun={onRerun} rerunning={rerunning} onSummarize={onSummarize} summarizeBusy={summarizeBusy} /> : null}</Drawer.Body>
         </Drawer.Dialog>
       </Drawer.Content>
     </Drawer.Backdrop>

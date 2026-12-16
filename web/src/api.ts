@@ -348,6 +348,21 @@ export async function getAttachment(id: string, attachmentId: number): Promise<A
   const { pages, ...rest } = r;
   return { ...rest, pages: Array.isArray(pages) ? pages.length : 0, pages_text: Array.isArray(pages) ? pages : [], images: Array.isArray(r.images) ? r.images : [] };
 }
+/** Summarize a kept file in parts; the summary is stored as a chat turn. Slow: a model call per part. Streams progress. */
+export const summarizeAttachment = (
+  id: string,
+  attachmentId: number,
+  model: string,
+  lang: string,
+  runId: string,
+  onEvent: (e: SseEvent) => void,
+) =>
+  stream(
+    `/api/sessions/${id}/attachments/${attachmentId}/summary`,
+    { headers: JSON_HEADERS, body: JSON.stringify({ model, lang, run_id: runId }) },
+    onEvent,
+  );
+
 export type ReocrResult = { attachment: Attachment; before_chars: number; after_chars: number; changed: boolean };
 /** Read a kept file again with OCR (over its stored page pictures). Slow: one OCR run. */
 export const reocrAttachment = (id: string, attachmentId: number) =>

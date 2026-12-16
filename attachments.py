@@ -20,7 +20,8 @@ import pypdfium2 as pdfium
 import rag_engine as rag
 
 MAX_ATTACH_BYTES = 20 * 1024 * 1024
-MAX_ATTACH_PAGES = 20
+MAX_ATTACH_PAGES = 20  # a scan or photo: every page is read by OCR, which takes seconds per page
+MAX_TEXT_PAGES = 60  # a file with a text layer: reading it is instant
 MAX_PAGE_POINTS = 3000  # longest page side in PDF points (A3 is 1191)
 MAX_IMAGE_PIXELS = 50_000_000  # refuse decompression bombs before decoding
 OCR_LONG_EDGE = 2600  # larger images are scaled down: OCR time grows with pixels
@@ -71,7 +72,8 @@ def _image_to_pdf(data: bytes) -> bytes:
     return out.getvalue()
 
 
-def _check_pdf(data: bytes) -> None:
+def _check_pdf(data: bytes) -> int:
+    """Refuse a damaged, too long or too large PDF. Returns its page count."""
     try:
         doc = pdfium.PdfDocument(data)
     except Exception as exc:  # noqa: BLE001
@@ -80,12 +82,13 @@ def _check_pdf(data: bytes) -> None:
         count = len(doc)
         if count < 1:
             raise AttachmentError("bad_file")
-        if count > MAX_ATTACH_PAGES:
+        if count > MAX_TEXT_PAGES:
             raise AttachmentError("too_many_pages", 413)
         for i in range(count):
             width, height = doc[i].get_size()
             if max(width, height) > MAX_PAGE_POINTS:
                 raise AttachmentError("page_too_large", 413)
+        return count
     finally:
         doc.close()
 
@@ -135,7 +138,7 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
         raise AttachmentError("unsupported_type", 415)
     name = rag.sanitize_filename(filename)
     pdf_bytes = data if kind == "pdf" else _image_to_pdf(data)
-    _check_pdf(pdf_bytes)
+    page_count = _check_pdf(pdf_bytes)
     images = _render_previews(pdf_bytes)
 
     with tempfile.TemporaryDirectory(prefix="jjda-att-") as tmp:  # 0700, removed on exit
@@ -152,6 +155,8 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
             if not rag.ocr_enabled():
                 raise AttachmentError("ocr_disabled", 409)
             method = "ocr"
+            if page_count > MAX_ATTACH_PAGES:  # refused before the slow part, not after
+                raise AttachmentError("too_many_pages", 413)
             try:
                 pages = rag.ocr_pdf(path, out_dir=Path(tmp) / "md")
             except Exception as exc:  # noqa: BLE001 - weights missing, out of memory, bad page

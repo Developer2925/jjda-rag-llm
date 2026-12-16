@@ -8,6 +8,7 @@ import {
   getMessages,
   getSessionDetails,
   stopChat,
+  summarizeAttachment,
   type Citation,
   type CompactResult,
   type Effort,
@@ -57,6 +58,17 @@ export type CompactionRun = {
   toPct: number | null;
 };
 
+/** A file being summarized: which step the server is on. `parts` is how many parts the file was cut into (0 for a short file). */
+export type SummaryRun = {
+  name: string;
+  stage: "starting" | "part" | "merge" | "final";
+  i: number;
+  n: number;
+  first: number | null;
+  last: number | null;
+  parts: number;
+};
+
 const pctOf = (c: ContextUsage | null): number | null =>
   c && c.used !== null ? Math.min(100, Math.round((c.used / c.limit) * 100)) : null;
 
@@ -81,6 +93,7 @@ export type ChatState = {
   context: ContextUsage | null;
   checkpoint: Checkpoint | null;
   compaction: CompactionRun | null;
+  summary: SummaryRun | null;
 };
 
 const EMPTY: ChatState = {
@@ -100,6 +113,7 @@ const EMPTY: ChatState = {
   context: null,
   checkpoint: null,
   compaction: null,
+  summary: null,
 };
 
 /** Skill id out of a stored mode_used value such as "skill:fall_response". */
@@ -435,6 +449,72 @@ export function useChat(
   );
   compactRef.current = compact;
 
+  /** Summarize a kept file. Same busy, stop and queue rules as a turn; the result is a new turn in the chat. */
+  const summarize = useCallback(
+    async (attachmentId: number, name: string, model: string, lang: string): Promise<"ok" | "stopped" | "error" | null> => {
+      const id = sessionRef.current;
+      if (!id || busyRef.current) return null;
+      if (doneTimer.current) clearTimeout(doneTimer.current);
+      busyRef.current = true;
+      steerRef.current = false;
+      modelRef.current = model;
+      const runId = crypto.randomUUID();
+      runRef.current = runId;
+      patch({
+        busy: true,
+        stage: "summarizing",
+        summary: { name, stage: "starting", i: 0, n: 0, first: null, last: null, parts: 0 },
+        compaction: null,
+        startedAt: Date.now(),
+        error: null,
+        stopping: false,
+        stopped: false,
+        model,
+      });
+      let outcome: "ok" | "stopped" | "error" = "ok";
+      let code = "";
+      let parts = 0;
+      try {
+        await summarizeAttachment(id, attachmentId, model, lang, runId, (e) => {
+          const d = e.data;
+          if (e.event === "progress") {
+            const stage = String(d.stage) as SummaryRun["stage"];
+            if (stage === "part") parts = Number(d.n) || 0;
+            patch({
+              summary: {
+                name,
+                stage,
+                i: Number(d.i) || 0,
+                n: Number(d.n) || 0,
+                first: typeof d.first === "number" ? d.first : null,
+                last: typeof d.last === "number" ? d.last : null,
+                parts,
+              },
+            });
+          } else if (e.event === "stopped") outcome = "stopped";
+          else if (e.event === "error") {
+            outcome = "error";
+            code = String(d.code ?? "");
+          }
+        });
+        // The new turn comes from the server, which is what a reload would show.
+        if (outcome === "ok") {
+          const messages = await getMessages(id);
+          if (sessionRef.current === id) patch({ messages });
+        }
+      } catch (err) {
+        outcome = "error";
+        code = err instanceof ApiError ? err.message : "";
+      } finally {
+        if (outcome === "error") patch({ error: code === "busy" ? "busy" : code === "model_unavailable" ? "offline" : "fail" });
+        patch({ summary: null });
+        settle(outcome, false);
+      }
+      return outcome;
+    },
+    [settle],
+  );
+
   /** Send now when idle. While a task runs, queue it, or with `steer` stop the task and run this next. */
   const submit = useCallback(
     (text: string, skillId: string | null, model: string, steer = false, files?: MsgFile[]) => {
@@ -542,6 +622,7 @@ export function useChat(
     state,
     send,
     compact,
+    summarize,
     setModel,
     submit,
     stop,

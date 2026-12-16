@@ -270,6 +270,11 @@ export default function App() {
     }
   };
 
+  const summarizeNow = async (attachmentId: number, name: string) => {
+    const outcome = await chat.summarize(attachmentId, name, chat.state.model, lang);
+    if (outcome === "stopped") toast(t(lang, "summaryStopped"), { timeout: 3000 });
+  };
+
   // Sent from Home. Files need a session to live in, so one is made first and the request goes into it.
   // If a file cannot be read nothing is sent and the empty session is removed.
   const sendFromHome = async (
@@ -415,6 +420,7 @@ export default function App() {
               onEffort={setEffort}
               onModel={chat.setModel}
               onCompact={() => void compactNow()}
+              onSummarize={(id, name) => void summarizeNow(id, name)}
               onOpenLibrary={() => go("library")}
               panelOpen={panelOpen}
               onPanel={setPanelOpen}
