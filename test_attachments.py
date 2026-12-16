@@ -646,6 +646,38 @@ def _():
         assert exc.code == "ocr_disabled" and exc.status == 409
 
 
+@check("v2. re-reading boosts contrast first: a faint page picture reaches OCR spread far wider than the original 147..208")
+def _():
+    from PIL import ImageDraw
+    import pypdfium2 as pdfium
+
+    faint = Image.new("RGB", (600, 800), (205, 205, 215))  # grey ink on a light-grey page: tones 150..215 only
+    ImageDraw.Draw(faint).rectangle((100, 700, 500, 740), fill=(150, 150, 160))
+    buf = io.BytesIO()
+    faint.save(buf, "JPEG", quality=90)
+    seen = {}
+    real = rag.ocr_pdf
+
+    def spy(path, out_dir=None):
+        doc = pdfium.PdfDocument(str(path))
+        try:
+            gray = doc[0].render(scale=1.0).to_pil().convert("L")
+        finally:
+            doc.close()
+        seen["extrema"] = gray.getextrema()
+        return real(path, out_dir=out_dir)
+
+    rag.ocr_pdf = spy
+    OCR["on"] = True
+    try:
+        att.reocr([buf.getvalue()])
+    finally:
+        rag.ocr_pdf = real
+        OCR["on"] = False
+    low, high = seen["extrema"]
+    assert (high - low) >= 150 and low <= 30, ("contrast was not stretched (it was 147..208 before)", seen)
+
+
 @check("w. route: POST .../attachments/{id}/ocr replaces the text, keeps the file, the pictures and the message link; errors are stable")
 def _():
     sid, other = new_session(), new_session()

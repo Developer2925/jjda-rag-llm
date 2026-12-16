@@ -185,15 +185,19 @@ def _page_texts(pages: List[Dict[str, Any]], method: str) -> Any:
 
 def reocr(images: List[bytes]) -> Dict[str, Any]:
     """Read a kept file again: OCR over its stored page pictures (the upload itself is not kept, so this
-    is the preview resolution). Raises AttachmentError. Blocking. Returns {pages, truncated}."""
+    is the preview resolution), with contrast equalized so faint text is found. Raises AttachmentError.
+    Blocking. Returns {pages, truncated}."""
     if not images:
         raise AttachmentError("no_pictures", 422)
     if not rag.ocr_enabled():
         raise AttachmentError("ocr_disabled", 409)
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     try:
-        pil = [Image.open(io.BytesIO(b)).convert("RGB") for b in images]
+        # Histogram equalization: faint text (a grey logo on a light page) gets contrast the detector can see.
+        # A plain stretch does not help when a coloured title already spans the range. Body text stays readable
+        # (checked on a real poster); markdown headings can come out as plain lines.
+        pil = [ImageOps.equalize(Image.open(io.BytesIO(b)).convert("L")).convert("RGB") for b in images]
         pdf = io.BytesIO()
         pil[0].save(pdf, "PDF", save_all=True, append_images=pil[1:], resolution=150.0)
         pdf_bytes = pdf.getvalue()
