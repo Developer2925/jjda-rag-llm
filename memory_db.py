@@ -37,8 +37,11 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "chat_sessions.db"
 
 NUM_CTX = 8192
-MAX_NUM_CTX = 16384
-CTX_CHOICES = (4096, 8192, 16384)  # what Settings offers per model; the largest is the cap
+MAX_NUM_CTX = 32768  # hard cap for any request
+CTX_CHOICES = (4096, 8192, 16384, 32768)  # what Settings can offer; the largest is the cap
+# The largest window a model is offered. Its real maximum is higher (qwen3:8b 40960), but qwen3 in Deep
+# mode already spends many tokens thinking, so it stays at 16k; the two qwen2.5 models allow 32768.
+MODEL_MAX_CTX: Dict[str, int] = {"qwen3:8b": 16384, "qwen2.5:7b": 32768, "qwen2.5-coder:7b": 32768}
 ANSWER_RESERVE = 1500
 NUM_PREDICT = 1500
 KEEP_ALIVE = "5m"
@@ -122,11 +125,19 @@ def _known_models() -> List[str]:
     return list(dict.fromkeys(MODEL_CHOICES + CHAT_MODELS))
 
 
+def ctx_choices_for(model: Optional[str]) -> List[int]:
+    """The windows Settings offers for `model`: none for an unknown one."""
+    if not isinstance(model, str) or model not in _known_models():
+        return []
+    top = MODEL_MAX_CTX.get(model, 16384)
+    return [c for c in CTX_CHOICES if c <= top]
+
+
 def model_num_ctx(model: Optional[str]) -> int:
     """The context window to use for `model`: the user's choice for it, else NUM_CTX.
-    A stored value that is not one of CTX_CHOICES (a damaged or hand-edited row) is ignored."""
+    A stored value that is not offered for this model (a damaged or hand-edited row) is ignored."""
     stored = get_setting(f"num_ctx:{model}") if model in _known_models() else None
-    return int(stored) if stored in {str(c) for c in CTX_CHOICES} else NUM_CTX
+    return int(stored) if stored in {str(c) for c in ctx_choices_for(model)} else NUM_CTX
 
 
 def set_model_num_ctx(model: Any, value: Any) -> None:
@@ -138,13 +149,47 @@ def set_model_num_ctx(model: Any, value: Any) -> None:
         with get_conn() as conn:
             conn.execute("DELETE FROM app_settings WHERE key = ?", (f"num_ctx:{model}",))
         return
-    if type(value) is not int or value not in CTX_CHOICES:
+    if type(value) is not int or value not in ctx_choices_for(model):
         raise ValueError("unsupported context window")
     set_setting(f"num_ctx:{model}", str(value))
 
 
 def all_model_ctx() -> Dict[str, int]:
     return {m: model_num_ctx(m) for m in _known_models()}
+
+
+AUTO_PCT_MIN, AUTO_PCT_MAX, AUTO_PCT_STEP = 20, 95, 5  # auto-compact threshold, % of the model's window; 0 = off
+
+
+def _auto_pct_ok(value: Any) -> bool:
+    return type(value) is int and (value == 0 or (AUTO_PCT_MIN <= value <= AUTO_PCT_MAX and value % AUTO_PCT_STEP == 0))
+
+
+def auto_compact_pct(model: Optional[str]) -> int:
+    """When to compact a chat on `model`, as a percentage of its context window; 0 is off (the default).
+    A stored value that is not a valid percentage is ignored, so a damaged row can only mean "off"."""
+    stored = get_setting(f"autocompact:{model}") if model in _known_models() else None
+    if stored is None or not stored.isdigit() or stored != str(int(stored)):
+        return 0
+    return int(stored) if _auto_pct_ok(int(stored)) else 0
+
+
+def set_auto_compact(model: Any, percent: Any) -> None:
+    """Remember a model's auto-compact percentage (0 removes it). ValueError for an unknown model or a
+    value that is not 0 or AUTO_PCT_MIN..AUTO_PCT_MAX in steps of AUTO_PCT_STEP."""
+    if not isinstance(model, str) or model not in _known_models():
+        raise ValueError("unknown model")
+    if not _auto_pct_ok(percent):
+        raise ValueError("unsupported percentage")
+    if percent == 0:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM app_settings WHERE key = ?", (f"autocompact:{model}",))
+        return
+    set_setting(f"autocompact:{model}", str(percent))
+
+
+def all_auto_compact() -> Dict[str, int]:
+    return {m: auto_compact_pct(m) for m in _known_models()}
 
 
 def fit_to_budget(

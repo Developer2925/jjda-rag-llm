@@ -4,6 +4,7 @@ import { ChartBar, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/re
 import { Composer } from "../components/Composer";
 import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
+import type { AutoRange } from "../components/AutoCompact";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
 import { getAttachment, getSessionDetails, putSessionInstructions, type Citation, type Effort, type MsgFile, type Rules } from "../api";
@@ -30,8 +31,9 @@ type Props = {
   onSteerQueued: (id: string) => void;
   onUnqueue: (id: string) => void;
   onResume: () => void;
-  autoK: number;
-  onAutoK: (k: number) => void;
+  autoPct: number;
+  autoRange?: AutoRange;
+  onAutoPct: (percent: number) => void;
   models: string[];
   recommended?: string;
   thinking?: string[];
@@ -69,7 +71,7 @@ function ChatInstructions({ lang, sessionId }: { lang: Lang; sessionId: string }
 }
 
 export function Chat({
-  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, models, recommended, thinking, effort, onEffort, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
+  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoPct, autoRange, onAutoPct, models, recommended, thinking, effort, onEffort, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
 }: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
@@ -342,8 +344,10 @@ export function Chat({
                   context={chat.context}
                   busy={chat.busy}
                   compacting={chat.stage === "compacting"}
-                  autoK={autoK}
-                  onAutoK={onAutoK}
+                  autoPct={autoPct}
+                  autoRange={autoRange}
+                  onAutoPct={onAutoPct}
+                  model={chat.model}
                   onCompact={onCompact}
                 />
               ) : null

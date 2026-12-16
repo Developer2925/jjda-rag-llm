@@ -13,7 +13,8 @@ import {
 } from "@heroui/react";
 import { Desktop, Moon, Sun } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
-import { getInstructions, putInstructions, setModelCtx, setOcr, type Rules, type Status } from "../api";
+import { getInstructions, putInstructions, setModelAutoCompact, setModelCtx, setOcr, type Rules, type Status } from "../api";
+import { AutoCompact } from "../components/AutoCompact";
 import { InstructionsEditor } from "../components/InstructionsEditor";
 import { StoragePanel } from "../components/StoragePanel";
 import type { ThemeMode } from "../components/Sidebar";
@@ -21,6 +22,7 @@ import { Scroll } from "../components/Scroll";
 import { SEG, SEG_ICON } from "../components/seg";
 import type { Palette, PaletteId } from "../palettes";
 import { PaletteDelete, PaletteFixer } from "../components/PaletteFixer";
+import type { SettingsSection } from "../route";
 
 type Props = {
   lang: Lang;
@@ -41,9 +43,11 @@ type Props = {
   onOpenLibrary: () => void;
   /** The server's status changed (OCR switch); reload it. */
   onStatusChange: () => void;
+  section: SettingsSection;
+  onSection: (section: SettingsSection) => void;
 };
 
-type Section = "general" | "instructions" | "models" | "privacy" | "storage" | "data" | "about";
+type Section = SettingsSection;
 
 const loadGlobal = () => getInstructions().then(({ text, language }) => ({ text, language }));
 const saveGlobal = (rules: Rules) => putInstructions(rules).then(({ text, language }) => ({ text, language }));
@@ -95,8 +99,9 @@ export function Settings({
   onPanel,
   onOpenLibrary,
   onStatusChange,
+  section,
+  onSection,
 }: Props) {
-  const [section, setSection] = useState<Section>("general");
   const [ocrAsk, setOcrAsk] = useState(false);
   const changeOcr = async (enabled: boolean) => {
     try {
@@ -115,8 +120,15 @@ export function Settings({
       toast(t(lang, "ctxFailed"), { timeout: 4000 });
     }
   };
+  const changeAuto = async (model: string, percent: number) => {
+    try {
+      await setModelAutoCompact(model, percent);
+      onStatusChange();
+    } catch {
+      toast(t(lang, "autoCompactFailed"), { timeout: 4000 });
+    }
+  };
   const ctxModels = status?.chat_models?.length ? status.chat_models : (status?.models ?? []);
-  const ctxChoices = status?.ctx_choices ?? [4096, 8192, 16384];
   const sections: [Section, string][] = [
     ["general", t(lang, "setGeneral")],
     ["instructions", t(lang, "setInstructions")],
@@ -139,7 +151,7 @@ export function Settings({
           variant="secondary"
           align="start"
           selectedKey={section}
-          onSelectionChange={(key) => setSection(String(key) as Section)}
+          onSelectionChange={(key) => onSection(String(key) as Section)}
           className="mt-8 flex-col gap-8 md:flex-row"
         >
           <Tabs.ListContainer className="md:w-[200px] md:shrink-0">
@@ -296,7 +308,7 @@ export function Settings({
                         </Select.Trigger>
                         <Select.Popover>
                           <ListBox>
-                            {ctxChoices.map((n) => (
+                            {(status?.model_ctx_choices?.[m] ?? [4096, 8192, 16384]).map((n) => (
                               <ListBox.Item key={n} id={String(n)} textValue={n.toLocaleString("en-US")}>
                                 <span className="flex items-center gap-2">
                                   {n.toLocaleString("en-US")}
@@ -314,6 +326,23 @@ export function Settings({
                     </Row>
                   );
                 })}
+                <div className="pt-5">
+                  <p className="text-[15px] font-medium">{t(lang, "autoCompact")}</p>
+                  <p className="mt-1 text-[13px] leading-5 text-[var(--muted)]">{t(lang, "autoCompactHelp")}</p>
+                </div>
+                {ctxModels.map((m) => (
+                  <Row key={`auto-${m}`} label={m}>
+                    <div className="w-64 max-w-full">
+                      <AutoCompact
+                        lang={lang}
+                        value={status?.model_autocompact?.[m] ?? 0}
+                        range={status?.autocompact_range}
+                        onChange={(p) => void changeAuto(m, p)}
+                        label={m}
+                      />
+                    </div>
+                  </Row>
+                ))}
                 <Row label={t(lang, "setEmbed")} help={t(lang, "setEmbedHelp")}>
                   {t(lang, "setEmbedValue")}
                 </Row>

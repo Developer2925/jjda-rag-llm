@@ -10,7 +10,7 @@ export type SystemStatus = {
 
 /** How hard a thinking-capable model reasons: fast = off, deep = on (slower). */
 export type Effort = "fast" | "deep";
-export type Status = { system: SystemStatus; models: string[]; chat_models?: string[]; recommended?: string; thinking?: string[]; count: number; context_limit?: number; model_ctx?: Record<string, number>; ctx_choices?: number[]; ocr_enabled?: boolean; ocr_forced?: boolean };
+export type Status = { system: SystemStatus; models: string[]; chat_models?: string[]; recommended?: string; thinking?: string[]; count: number; context_limit?: number; model_ctx?: Record<string, number>; model_ctx_choices?: Record<string, number[]>; model_autocompact?: Record<string, number>; autocompact_range?: { min: number; max: number; step: number }; ocr_enabled?: boolean; ocr_forced?: boolean };
 
 export type Skill = {
   /** Where an installed skill came from (text), e.g. github:owner/repo. */
@@ -195,6 +195,9 @@ export const setOcr = (enabled: boolean, acknowledge = false) =>
 /** One model's context window. null puts it back to the default. The server accepts only its own choices (16k at most). */
 export const setModelCtx = (model: string, numCtx: number | null) =>
   request<{ model_ctx: Record<string, number> }>("PUT", "/api/settings/model-ctx", { model, num_ctx: numCtx });
+/** When one model's chats compact on their own: a percentage of its window, 0 is off. The server checks the range. */
+export const setModelAutoCompact = (model: string, percent: number) =>
+  request<{ model_autocompact: Record<string, number> }>("PUT", "/api/settings/model-autocompact", { model, percent });
 /** Ask the local model to correct a palette file. The reply is untrusted: the caller lints it before use. */
 export const repairPaletteCss = async (id: string, css: string, errors: string[], tokens: readonly string[]) =>
   (await request<{ css: string }>("POST", "/api/palette/repair", { id, css, errors, tokens })).css;

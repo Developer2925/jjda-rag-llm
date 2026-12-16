@@ -18,6 +18,7 @@ import {
   listSessions,
   listSkills,
   searchSessions,
+  setModelAutoCompact,
   uploadAttachment,
   type Agent,
   type Effort,
@@ -93,7 +94,7 @@ export default function App() {
     [mode],
   );
 
-  const chat = useChat(reloadSessions, mode, effort);
+  const chat = useChat(reloadSessions, mode, effort, status?.model_autocompact);
 
   useEffect(() => {
     localStorage.setItem(MODE_KEY, mode);
@@ -249,6 +250,14 @@ export default function App() {
   const go = (next: View) =>
     navigate({ view: next, sessionId: next === "chat" ? activeId : null });
 
+  const changeAutoCompact = async (model: string, percent: number) => {
+    try {
+      await setModelAutoCompact(model, percent);
+      await reloadStatus();
+    } catch {
+      toast(t(lang, "autoCompactFailed"), { variant: "danger", timeout: 4000 });
+    }
+  };
   const compactNow = async () => {
     try {
       const result = await chat.compact(chat.state.model);
@@ -371,6 +380,8 @@ export default function App() {
               onPanel={setPanelOpen}
               onOpenLibrary={() => go("library")}
               onStatusChange={() => void reloadStatus()}
+              section={route.section ?? "general"}
+              onSection={(section) => navigate({ view: "settings", sessionId: null, section }, true)}
             />
           ) : view === "library" ? (
             <Library lang={lang} onChanged={() => void reloadStatus()} />
@@ -394,8 +405,9 @@ export default function App() {
               onSteerQueued={chat.steerQueued}
               onUnqueue={chat.unqueue}
               onResume={chat.resume}
-              autoK={chat.autoK}
-              onAutoK={chat.setAutoK}
+              autoPct={status?.model_autocompact?.[chat.state.model] ?? 0}
+              autoRange={status?.autocompact_range}
+              onAutoPct={(p) => void changeAutoCompact(chat.state.model, p)}
               models={models}
               recommended={recommended}
               thinking={thinking}

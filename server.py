@@ -263,6 +263,7 @@ async def api_status(request: Request):
         models = [m for m in mdb.MODEL_CHOICES if m in installed]  # RAG picker
         chat_models = [m for m in mdb.CHAT_MODELS if m in installed]  # general chat picker (adds the coder model)
         count = await run_in_threadpool(rag.collection_count)
+        model_ctx = await run_in_threadpool(mdb.all_model_ctx)
     except Exception:  # noqa: BLE001
         LOG.exception("status failed")
         return _bad("status_unavailable", 500)
@@ -275,8 +276,10 @@ async def api_status(request: Request):
             "thinking": [m for m in mdb.THINKING_MODELS if m in installed],
             "count": count,
             "context_limit": mdb.clamp_num_ctx(mdb.NUM_CTX),  # the default; each model's own is in model_ctx
-            "model_ctx": await run_in_threadpool(mdb.all_model_ctx),
-            "ctx_choices": list(mdb.CTX_CHOICES),
+            "model_ctx": model_ctx,
+            "model_autocompact": await run_in_threadpool(mdb.all_auto_compact),
+            "autocompact_range": {"min": mdb.AUTO_PCT_MIN, "max": mdb.AUTO_PCT_MAX, "step": mdb.AUTO_PCT_STEP},
+            "model_ctx_choices": {m: mdb.ctx_choices_for(m) for m in model_ctx},
             "ocr_enabled": rag.ocr_enabled(),
             "ocr_forced": rag.ocr_forced(),
         }
@@ -556,7 +559,7 @@ async def settings_ocr(request: Request):
 
 async def settings_model_ctx(request: Request):
     """Set one model's context window (null = back to the default). The model must be a known one and the
-    value one of mdb.CTX_CHOICES, so the setting can neither grow past the 16k cap nor name an arbitrary key."""
+    value one of mdb.ctx_choices_for(model), so the setting can neither pass that model's maximum nor name an arbitrary key."""
     data = await _json(request)
     if data is None or "model" not in data or "num_ctx" not in data:
         return _bad("bad_json")
@@ -565,6 +568,19 @@ async def settings_model_ctx(request: Request):
     except ValueError as exc:
         return _bad("bad_model" if "model" in str(exc) else "bad_ctx")
     return JSONResponse({"model_ctx": await run_in_threadpool(mdb.all_model_ctx)})
+
+
+async def settings_model_autocompact(request: Request):
+    """Set when a model's chats compact on their own, as a percentage of its window (0 = off). Same rules as
+    the context window: a known model and a value from the fixed range, so nothing else reaches the settings table."""
+    data = await _json(request)
+    if data is None or "model" not in data or "percent" not in data:
+        return _bad("bad_json")
+    try:
+        await run_in_threadpool(mdb.set_auto_compact, data["model"], data["percent"])
+    except ValueError as exc:
+        return _bad("bad_model" if "model" in str(exc) else "bad_percent")
+    return JSONResponse({"model_autocompact": await run_in_threadpool(mdb.all_auto_compact)})
 
 
 async def _instructions_body(request: Request) -> Optional[Tuple[str, Optional[str]]]:
@@ -1442,6 +1458,7 @@ routes = [
     Route("/api/instructions", instructions_global, methods=["GET", "PUT"]),
     Route("/api/settings/ocr", settings_ocr, methods=["PUT"]),
     Route("/api/settings/model-ctx", settings_model_ctx, methods=["PUT"]),
+    Route("/api/settings/model-autocompact", settings_model_autocompact, methods=["PUT"]),
     Route("/api/palette/repair", palette_repair, methods=["POST"]),
     Route("/api/palettes", palettes_list, methods=["GET"]),
     Route("/api/palettes/{palette_id}", palettes_item, methods=["PUT", "DELETE"]),

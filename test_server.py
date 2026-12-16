@@ -192,18 +192,39 @@ class FakeMDB:
         self.chat_text[session_id] = text.strip()
         return self.chat_text[session_id]
 
-    CTX_CHOICES = (4096, 8192, 16384)
+    CTX_CHOICES = (4096, 8192, 16384, 32768)
     model_ctx = {}
+
+    def ctx_choices_for(self, model):
+        if model not in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"):
+            return []
+        return [c for c in self.CTX_CHOICES if c <= (16384 if model == "qwen3:8b" else 32768)]
 
     def set_model_num_ctx(self, model, value):
         if model not in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"):
             raise ValueError("unknown model")
-        if value is not None and (type(value) is not int or value not in self.CTX_CHOICES):
+        if value is not None and (type(value) is not int or value not in self.ctx_choices_for(model)):
             raise ValueError("unsupported context window")
         if value is None:
             self.model_ctx.pop(model, None)
         else:
             self.model_ctx[model] = value
+
+    auto_pct = {}
+    AUTO_PCT_MIN, AUTO_PCT_MAX, AUTO_PCT_STEP = 20, 95, 5
+
+    def set_auto_compact(self, model, pct):
+        if model not in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b"):
+            raise ValueError("unknown model")
+        if type(pct) is not int or not (pct == 0 or (20 <= pct <= 95 and pct % 5 == 0)):
+            raise ValueError("unsupported percentage")
+        if pct == 0:
+            self.auto_pct.pop(model, None)
+        else:
+            self.auto_pct[model] = pct
+
+    def all_auto_compact(self):
+        return {m: self.auto_pct.get(m, 0) for m in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b")}
 
     def all_model_ctx(self):
         return {m: self.model_ctx.get(m, 8192) for m in ("qwen3:8b", "qwen2.5:7b", "qwen2.5-coder:7b")}
@@ -1582,14 +1603,18 @@ def _():
     url = "/api/settings/model-ctx"
     status = client.get("/api/status").json()
     assert status["model_ctx"] == {"qwen3:8b": 8192, "qwen2.5:7b": 8192, "qwen2.5-coder:7b": 8192}, status
-    assert status["ctx_choices"] == [4096, 8192, 16384], status
+    assert status["model_ctx_choices"] == {"qwen3:8b": [4096, 8192, 16384], "qwen2.5:7b": [4096, 8192, 16384, 32768],
+                                           "qwen2.5-coder:7b": [4096, 8192, 16384, 32768]}, status
     ok = client.put(url, json={"model": "qwen2.5-coder:7b", "num_ctx": 16384}, headers=ORIGIN)
     assert ok.status_code == 200 and ok.json()["model_ctx"]["qwen2.5-coder:7b"] == 16384, ok.text
     assert client.get("/api/status").json()["model_ctx"]["qwen2.5-coder:7b"] == 16384
     assert client.get("/api/status").json()["model_ctx"]["qwen3:8b"] == 8192, "other models are untouched"
     reset = client.put(url, json={"model": "qwen2.5-coder:7b", "num_ctx": None}, headers=ORIGIN)
     assert reset.status_code == 200 and reset.json()["model_ctx"]["qwen2.5-coder:7b"] == 8192
-    for bad in ({"model": "qwen3:8b", "num_ctx": 32768}, {"model": "qwen3:8b", "num_ctx": "8192"}, {"model": "qwen3:8b", "num_ctx": True},
+    ok32 = client.put(url, json={"model": "qwen2.5:7b", "num_ctx": 32768}, headers=ORIGIN)
+    assert ok32.status_code == 200 and ok32.json()["model_ctx"]["qwen2.5:7b"] == 32768, ok32.text
+    client.put(url, json={"model": "qwen2.5:7b", "num_ctx": None}, headers=ORIGIN)
+    for bad in ({"model": "qwen3:8b", "num_ctx": 32768}, {"model": "qwen2.5:7b", "num_ctx": 65536}, {"model": "qwen3:8b", "num_ctx": "8192"}, {"model": "qwen3:8b", "num_ctx": True},
                 {"model": "qwen3:8b", "num_ctx": 0}, {"model": "llama3:8b", "num_ctx": 4096}, {"model": "", "num_ctx": 4096},
                 {"model": 5, "num_ctx": 4096}, {"num_ctx": 4096}, {"model": "qwen3:8b"}, {}):
         r = client.put(url, json=bad, headers=ORIGIN)
@@ -1601,6 +1626,29 @@ def _():
     client.put(url, json={"model": "qwen3:8b", "num_ctx": 4096}, headers=ORIGIN)
     r = client.post("/api/chat", json={"text": "転倒しました", "model": "qwen3:8b"}, headers=ORIGIN)
     assert r.status_code == 200 and server.mdb.prompt_model == "qwen3:8b", getattr(server.mdb, "prompt_model", None)
+
+
+@check("z26. Per-model auto-compact percentage: PUT validates model and value, status lists them and the allowed range")
+def _():
+    server, client = fresh_client()
+    server.mdb.auto_pct = {}
+    url = "/api/settings/model-autocompact"
+    status = client.get("/api/status").json()
+    assert status["model_autocompact"] == {"qwen3:8b": 0, "qwen2.5:7b": 0, "qwen2.5-coder:7b": 0}, status
+    assert status["autocompact_range"] == {"min": 20, "max": 95, "step": 5}, status
+    ok = client.put(url, json={"model": "qwen2.5:7b", "percent": 60}, headers=ORIGIN)
+    assert ok.status_code == 200 and ok.json()["model_autocompact"]["qwen2.5:7b"] == 60, ok.text
+    assert client.get("/api/status").json()["model_autocompact"]["qwen3:8b"] == 0, "other models are untouched"
+    off = client.put(url, json={"model": "qwen2.5:7b", "percent": 0}, headers=ORIGIN)
+    assert off.status_code == 200 and off.json()["model_autocompact"]["qwen2.5:7b"] == 0
+    for bad in ({"model": "qwen3:8b", "percent": 101}, {"model": "qwen3:8b", "percent": 19}, {"model": "qwen3:8b", "percent": 52},
+                {"model": "qwen3:8b", "percent": "50"}, {"model": "qwen3:8b", "percent": True}, {"model": "qwen3:8b", "percent": None},
+                {"model": "llama3:8b", "percent": 50}, {"model": 5, "percent": 50}, {"percent": 50}, {"model": "qwen3:8b"}, {}):
+        r = client.put(url, json=bad, headers=ORIGIN)
+        assert r.status_code == 400, (bad, r.status_code, r.text)
+    assert server.mdb.auto_pct == {}, "refused requests change nothing"
+    assert client.put(url, content=b"x", headers=ORIGIN).status_code == 400
+    assert client.put(url, json={"model": "qwen3:8b", "percent": 50}).status_code == 403, "needs Origin and X-JJDA"
 
 
 def main():

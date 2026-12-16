@@ -1,3 +1,4 @@
+import { autoCompactDue } from "./lib/autoCompact";
 import { useCallback, useRef, useState } from "react";
 import { applyEvent, finishSteps, type TraceStep } from "./lib/trace";
 import {
@@ -34,15 +35,6 @@ export type ContextUsage = {
   /** A request older than the newest one exists, so there is something to summarize. */
   canCompact: boolean;
 };
-
-const AUTO_KEY = "jjda.autocompact";
-/** Auto-compact thresholds offered in the ring, in thousands of tokens. 0 is off. */
-export const AUTO_COMPACT_OPTIONS = [0, 3, 4, 5, 6, 7] as const;
-
-function loadAuto(): number {
-  const n = Number(localStorage.getItem(AUTO_KEY));
-  return (AUTO_COMPACT_OPTIONS as readonly number[]).includes(n) ? n : 0;
-}
 
 export type ChatState = {
   sessionId: string | null;
@@ -94,7 +86,16 @@ function modelFromMessages(messages: Message[]): string {
   return [...messages].reverse().find((m) => m.model_used)?.model_used ?? EMPTY.model;
 }
 
-export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag", effort: Effort = "fast") {
+const NO_AUTO: Record<string, number> = {};
+localStorage.removeItem("jjda.autocompact"); // the old browser-only, token-count setting; it is now a percentage per model, kept on the server
+
+/** `autoCompact`: per model, the share of its context window (percent) at which a chat compacts itself; 0 or missing is off. */
+export function useChat(
+  onSessionsChanged: () => void,
+  mode: SessionKind = "rag",
+  effort: Effort = "fast",
+  autoCompact: Record<string, number> = NO_AUTO,
+) {
   const [state, setState] = useState<ChatState>(EMPTY);
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -108,13 +109,8 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
   const runRef = useRef<string | undefined>(undefined);
   const nextId = useRef(0);
   const modelRef = useRef(EMPTY.model);
-  const [autoK, setAutoKState] = useState(loadAuto);
-  const autoRef = useRef(autoK);
-  const setAutoK = useCallback((k: number) => {
-    autoRef.current = k;
-    setAutoKState(k);
-    localStorage.setItem(AUTO_KEY, String(k));
-  }, []);
+  const autoRef = useRef(autoCompact);
+  autoRef.current = autoCompact; // read when a turn ends, so a change in Settings applies to the next answer
 
   const setQueue = (queue: QueueItem[]) => {
     queueRef.current = queue;
@@ -202,17 +198,16 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
       if (outcome === "error") setPaused(true);
       void (async () => {
         const ctx = await refreshContext();
-        const limit = autoRef.current * 1000;
+        // The share of the window this model may fill before the chat is compacted (0 = never).
+        const pct = autoRef.current[modelRef.current] ?? 0;
         // Only after a turn: a compaction must not trigger another one.
         const due =
           canAuto &&
           outcome === "ok" &&
           !steerRef.current &&
-          limit > 0 &&
           ctx !== null &&
-          ctx.used !== null &&
           ctx.canCompact &&
-          ctx.used >= limit;
+          autoCompactDue(ctx.used, ctx.limit, pct);
         // compact() settles on its own and then runs the queue.
         if (due && !busyRef.current && (await compactRef.current?.(modelRef.current)) !== null) return;
         drain(outcome);
@@ -486,8 +481,6 @@ export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag"
     state,
     send,
     compact,
-    autoK,
-    setAutoK,
     setModel,
     submit,
     stop,
