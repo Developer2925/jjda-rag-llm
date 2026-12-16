@@ -652,7 +652,7 @@ async def session_instructions(request: Request):
 
 ATTACH_ERRORS = {  # stable codes for the UI; the HTTP status comes from AttachmentError
     "ocr_disabled", "empty_file", "too_large", "unsupported_type", "bad_file", "too_many_pages",
-    "page_too_large", "too_much_text", "ocr_failed", "no_text", "image_too_large",
+    "page_too_large", "too_much_text", "ocr_failed", "no_text", "image_too_large", "no_pictures",
 }
 
 
@@ -717,6 +717,44 @@ async def attachment_item(request: Request):
     if not await run_in_threadpool(mdb.delete_attachment, session_id, int(raw)):
         return _bad("not_found", 404)
     return JSONResponse({"deleted": True})
+
+
+async def attachment_reocr(request: Request):
+    """Read one kept file again with OCR, over its stored page pictures, and replace its text.
+    Heavy like a first read: one at a time. A failed or empty read keeps the old text."""
+    session_id = request.path_params["session_id"]
+    raw = request.path_params["attachment_id"]
+    if not _valid_session_id(session_id) or not raw.isdigit() or len(raw) > 9:
+        return _bad("bad_id")
+    attachment_id = int(raw)
+    current = await run_in_threadpool(mdb.get_attachment, session_id, attachment_id)
+    if current is None:
+        return _bad("not_found", 404)
+    if current["method"] != "ocr":  # a text layer is exact; OCR over its picture could only make it worse
+        return _bad("not_ocr", 409)
+    pictures = await run_in_threadpool(mdb.get_attachment_pictures, session_id, attachment_id)
+    if not HEAVY_LOCK.acquire(blocking=False):
+        return _bad("busy", 409)
+    try:
+        result = await run_in_threadpool(att.reocr, pictures or [])
+    except att.AttachmentError as exc:
+        return _bad(exc.code if exc.code in ATTACH_ERRORS else "bad_file", exc.status)
+    except Exception:  # noqa: BLE001
+        LOG.exception("re-reading an attachment failed")
+        return _bad("attach_failed", 500)
+    finally:
+        HEAVY_LOCK.release()
+    summary = await run_in_threadpool(
+        mdb.replace_attachment_text, session_id, attachment_id, "ocr", result["pages"], result["truncated"]
+    )
+    if summary is None:
+        return _bad("not_found", 404)
+    before = [(p.get("page"), p.get("text", "")) for p in current["pages"]]
+    after = [(p["page"], p["text"]) for p in result["pages"]]
+    return JSONResponse(
+        {"attachment": summary, "before_chars": sum(len(t) for _, t in before), "after_chars": summary["chars"], "changed": before != after},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def attachment_page(request: Request):
@@ -1119,7 +1157,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             else:
                 notice = await run_in_threadpool(mdb.grounding_notice, answer, list(hits) + attach_chunks)
             ungrounded = bool(notice)
-            answer += notice
+            answer += notice + mdb.ocr_notice(attach_chunks)
         except mdb.RunCancelled:
             yield _sse("stopped", {})
             yield _sse("done", {"session_id": session_id})
@@ -1452,6 +1490,7 @@ routes = [
     Route("/api/sessions/{session_id}/attachments", attachments_collection, methods=["GET", "POST"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}", attachment_item, methods=["GET", "DELETE"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}/page/{page}", attachment_page, methods=["GET"]),
+    Route("/api/sessions/{session_id}/attachments/{attachment_id}/ocr", attachment_reocr, methods=["POST"]),
     Route("/api/storage", storage_list, methods=["GET"]),
     Route("/api/storage/delete", storage_delete, methods=["POST"]),
     Route("/api/storage/download", storage_download, methods=["GET"]),

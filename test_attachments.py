@@ -586,6 +586,132 @@ def _():
             mdb.BASE_DIR, mdb.DB_PATH = saved
 
 
+@check("u. prompt: every file says 万/億 convert exactly and 'extract' means the original text first; the OCR caveat is a server note, not a prompt line")
+def _():
+    ocr = mdb.format_attachments([{"name": "poster.jpg", "method": "ocr", "page": 1, "text": "予防患者 250 万人"}])
+    txt = mdb.format_attachments([{"name": "memo.pdf", "method": "text", "page": 1, "text": "本文"}])
+    for block in (ocr, txt):
+        assert "1万=10,000" in block and "原文" in block, block
+    assert "ロゴ" not in ocr, "a small model ignored this line; the note below is added by the server instead"
+    assert mdb.format_attachments([]) == ""
+
+
+@check("x. OCR note: an answer that used OCR text ends with a one-line note (logos and styled text can be missed); a text layer gets none")
+def _():
+    ocr = [{"name": "p.jpg", "method": "ocr", "page": 1, "text": "x"}]
+    txt = [{"name": "m.pdf", "method": "text", "page": 1, "text": "y"}]
+    note = mdb.ocr_notice(ocr)
+    assert "OCR" in note and "ロゴ" in note and "logos" in note and note.startswith("\n"), repr(note)
+    assert mdb.ocr_notice(txt) == "" and mdb.ocr_notice([]) == "" and mdb.ocr_notice(None) == ""
+    assert mdb.ocr_notice(ocr + txt) == note, "once, however many chunks"
+    sid = new_session()
+    OCR["on"] = True
+    try:
+        client.post(f"/api/sessions/{sid}/attachments", files={"file": ("scan.pdf", scan_pdf(), "application/pdf")}, headers=ORIGIN)
+    finally:
+        OCR["on"] = False
+    real = (mdb.call_ollama, rag.hybrid_search)
+    mdb.call_ollama = lambda *a, **k: "手書きメモには転倒と書かれています（添付: scan.pdf p.1）。"
+    rag.hybrid_search = lambda *a, **k: []
+    try:
+        r = client.post("/api/chat", json={"text": "添付に転倒はありますか？", "session_id": sid}, headers=ORIGIN)
+    finally:
+        mdb.call_ollama, rag.hybrid_search = real
+    assert "ロゴ" in r.text, r.text[-400:]
+    saved = [m for m in mdb.get_messages(sid) if m["role"] == "assistant"][-1]["content"]
+    assert saved.rstrip().endswith(note.strip()), "the note is part of the stored answer, so a reload shows it"
+
+
+@check("v. re-reading a kept file: OCR runs on its stored page pictures, needs OCR on, and refuses a file with no pictures")
+def _():
+    OCR["on"] = True
+    try:
+        out = att.extract("scan.pdf", scan_pdf())
+        OCR_CALLS.clear()
+        again = att.reocr(out["images"])
+        call = OCR_CALLS[-1]
+        assert call["existed"] and not call["path"].exists(), "page pictures go through a temp PDF that is removed"
+        assert "手書きメモ" in again["pages"][0]["text"] and again["truncated"] is False, again
+        try:
+            att.reocr([])
+            raise AssertionError("expected no_pictures")
+        except att.AttachmentError as exc:
+            assert exc.code == "no_pictures" and exc.status == 422
+    finally:
+        OCR["on"] = False
+    try:
+        att.reocr(out["images"])
+        raise AssertionError("expected ocr_disabled")
+    except att.AttachmentError as exc:
+        assert exc.code == "ocr_disabled" and exc.status == 409
+
+
+@check("w. route: POST .../attachments/{id}/ocr replaces the text, keeps the file, the pictures and the message link; errors are stable")
+def _():
+    sid, other = new_session(), new_session()
+    url = f"/api/sessions/{sid}/attachments"
+    OCR["on"] = True
+    try:
+        made = client.post(url, files={"file": ("scan.pdf", scan_pdf(), "application/pdf")}, headers=ORIGIN).json()
+        with mdb.get_conn() as conn:
+            conn.execute("UPDATE attachments SET pages_json = ? WHERE id = ?", (json.dumps([{"page": 1, "text": "古い"}]), made["id"]))
+        mid = mdb.append_message(sid, "user", "see file")
+        mdb.link_attachments(sid, mid)
+        run = f"{url}/{made['id']}/ocr"
+        assert client.post(run).status_code == 403, "a write needs Origin and X-JJDA"
+        ok = client.post(run, headers=ORIGIN)
+        assert ok.status_code == 200, ok.text
+        body = ok.json()
+        assert body["before_chars"] == 2 and body["after_chars"] > 2 and body["changed"] is True, body
+        assert body["attachment"]["id"] == made["id"] and body["attachment"]["method"] == "ocr", body
+        got = client.get(f"{url}/{made['id']}").json()
+        assert "手書きメモ" in got["pages"][0]["text"] and got["images"] == [1], got
+        with mdb.get_conn() as conn:
+            assert conn.execute("SELECT message_id FROM attachments WHERE id = ?", (made["id"],)).fetchone()[0] == mid
+        assert client.post(run, headers=ORIGIN).json()["changed"] is False, "same text again: nothing changed"
+        # wrong chat, missing id, bad ids
+        assert client.post(f"/api/sessions/{other}/attachments/{made['id']}/ocr", headers=ORIGIN).status_code == 404
+        assert client.post(f"{url}/9999/ocr", headers=ORIGIN).status_code == 404
+        assert client.post(f"{url}/x/ocr", headers=ORIGIN).status_code == 400
+        assert client.post("/api/sessions/not-an-id/attachments/1/ocr", headers=ORIGIN).status_code == 400
+        # busy: the heavy lock is taken
+        server.HEAVY_LOCK.acquire()
+        try:
+            busy = client.post(run, headers=ORIGIN)
+            assert busy.status_code == 409 and busy.json() == {"error": "busy"}
+        finally:
+            server.HEAVY_LOCK.release()
+        # a file kept without pictures cannot be re-read
+        old = mdb.add_attachment(sid, "old.png", "png", "ocr", [{"page": 1, "text": "x"}])
+        nopic = client.post(f"{url}/{old['id']}/ocr", headers=ORIGIN)
+        assert nopic.status_code == 422 and nopic.json() == {"error": "no_pictures"}
+        # a text-layer file is exact already: OCR would only make it worse, so it is refused
+        exact = mdb.add_attachment(sid, "t.pdf", "pdf", "text", [{"page": 1, "text": "正確"}], images=[image_bytes("JPEG")])
+        refused = client.post(f"{url}/{exact['id']}/ocr", headers=ORIGIN)
+        assert refused.status_code == 409 and refused.json() == {"error": "not_ocr"}
+        assert client.get(f"{url}/{exact['id']}").json()["pages"][0]["text"] == "正確"
+        # OCR that finds nothing keeps the old text
+        real = rag.ocr_pdf
+        rag.ocr_pdf = lambda path, out_dir=None: [{"page": 1, "markdown": "   "}]
+        try:
+            before = client.get(f"{url}/{made['id']}").json()["pages"]
+            empty = client.post(run, headers=ORIGIN)
+            assert empty.status_code == 422 and empty.json() == {"error": "no_text"}
+            assert client.get(f"{url}/{made['id']}").json()["pages"] == before
+            rag.ocr_pdf = lambda path, out_dir=None: (_ for _ in ()).throw(RuntimeError("weights missing"))
+            failed = client.post(run, headers=ORIGIN)
+            assert failed.status_code == 500 and failed.json() == {"error": "ocr_failed"}
+            assert client.get(f"{url}/{made['id']}").json()["pages"] == before
+        finally:
+            rag.ocr_pdf = real
+        assert server.HEAVY_LOCK.acquire(blocking=False), "lock leaked"
+        server.HEAVY_LOCK.release()
+    finally:
+        OCR["on"] = False
+    off = client.post(run, headers=ORIGIN)
+    assert off.status_code == 409 and off.json() == {"error": "ocr_disabled"}
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

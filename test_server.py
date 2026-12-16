@@ -158,6 +158,9 @@ class FakeMDB:
     def get_attachment_docs(self, session_id):
         return self.attach_docs
 
+    def ocr_notice(self, chunks):
+        return ""
+
     def select_attachment_chunks(self, docs, query):
         self.attach_query = query
         return [{"name": "f.pdf", "method": "text", "page": 1, "text": "添付の本文"}]

@@ -7,7 +7,7 @@ import { ContextRing } from "../components/ContextRing";
 import type { AutoRange } from "../components/AutoCompact";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
-import { getAttachment, getSessionDetails, putSessionInstructions, type Citation, type Effort, type MsgFile, type Rules } from "../api";
+import { ApiError, getAttachment, getSessionDetails, reocrAttachment, putSessionInstructions, type Citation, type Effort, type MsgFile, type Rules } from "../api";
 import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
 import { InstructionsEditor } from "../components/InstructionsEditor";
 import type { ChatState } from "../useChat";
@@ -113,6 +113,28 @@ export function Chat({
         });
     } catch {
       if (seq === previewSeq.current) setPreview({ name: item.name, failed: true });
+    }
+  };
+  const [rerunning, setRerunning] = useState(false);
+  const rerunOcr = async () => {
+    const sid = chat.sessionId;
+    const aid = preview?.attachmentId;
+    if (!sid || aid === undefined || rerunning) return;
+    setRerunning(true);
+    try {
+      const r = await reocrAttachment(sid, aid);
+      toast(
+        r.changed
+          ? fmt(t(lang, "attachRerunChanged"), { before: String(r.before_chars), after: String(r.after_chars) })
+          : t(lang, "attachRerunSame"),
+        { timeout: 5000 },
+      );
+      await openFile(aid);
+    } catch (err) {
+      const code = err instanceof ApiError ? err.message : "fail";
+      toast(t(lang, `attachErr_${code}` as "attachErr_fail") ?? t(lang, "attachErr_fail"), { variant: "danger", timeout: 6000 });
+    } finally {
+      setRerunning(false);
     }
   };
   const addFile = async (file: File) => {
@@ -370,6 +392,8 @@ export function Chat({
         lang={lang}
         target={preview}
         narrow={narrow}
+        onRerun={() => void rerunOcr()}
+        rerunning={rerunning}
         onClose={() => {
           previewSeq.current += 1;
           setPreview(null);

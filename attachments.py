@@ -157,6 +157,14 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
             except Exception as exc:  # noqa: BLE001 - weights missing, out of memory, bad page
                 raise AttachmentError("ocr_failed", 500) from exc
 
+    kept, truncated = _page_texts(pages, method)
+    if not kept:
+        raise AttachmentError("no_text", 422)
+    return {"name": name, "kind": kind, "method": method, "pages": kept, "truncated": truncated, "images": images}
+
+
+def _page_texts(pages: List[Dict[str, Any]], method: str) -> Any:
+    """Clean the page texts and cap their total size. Returns (kept pages, truncated)."""
     kept: List[Dict[str, Any]] = []
     total = 0
     truncated = False
@@ -172,9 +180,37 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
         total += len(text)
         if truncated:
             break
+    return kept, truncated
+
+
+def reocr(images: List[bytes]) -> Dict[str, Any]:
+    """Read a kept file again: OCR over its stored page pictures (the upload itself is not kept, so this
+    is the preview resolution). Raises AttachmentError. Blocking. Returns {pages, truncated}."""
+    if not images:
+        raise AttachmentError("no_pictures", 422)
+    if not rag.ocr_enabled():
+        raise AttachmentError("ocr_disabled", 409)
+    from PIL import Image
+
+    try:
+        pil = [Image.open(io.BytesIO(b)).convert("RGB") for b in images]
+        pdf = io.BytesIO()
+        pil[0].save(pdf, "PDF", save_all=True, append_images=pil[1:], resolution=150.0)
+        pdf_bytes = pdf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - a damaged picture
+        raise AttachmentError("bad_file") from exc
+    _check_pdf(pdf_bytes)
+    with tempfile.TemporaryDirectory(prefix="jjda-att-") as tmp:
+        path = Path(tmp) / "in.pdf"
+        path.write_bytes(pdf_bytes)
+        try:
+            pages = rag.ocr_pdf(path, out_dir=Path(tmp) / "md")
+        except Exception as exc:  # noqa: BLE001
+            raise AttachmentError("ocr_failed", 500) from exc
+    kept, truncated = _page_texts(pages, "ocr")
     if not kept:
         raise AttachmentError("no_text", 422)
-    return {"name": name, "kind": kind, "method": method, "pages": kept, "truncated": truncated, "images": images}
+    return {"pages": kept, "truncated": truncated}
 
 
 def build_zip(files: List[Dict[str, Any]]) -> bytes:
