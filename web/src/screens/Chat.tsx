@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Chip, Popover, Spinner, toast } from "@heroui/react";
 import { ChartBar, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import { Composer } from "../components/Composer";
@@ -18,6 +18,8 @@ import { AnswerActions, UserMessage } from "../components/MessageBubble";
 import { Answer } from "../components/Answer";
 import { TraceList, TraceSummary } from "../components/Trace";
 import { Sources } from "../components/Sources";
+import { Checkpoint } from "../components/Checkpoint";
+import { CompactionNotice } from "../components/CompactionNotice";
 import { useAttachments } from "../useAttachments";
 
 type Props = {
@@ -201,10 +203,10 @@ export function Chat({
 
       <Scroll wrapperClassName="min-h-0 flex-1" className="px-6" toBottomLabel={t(lang, "toBottom")}>
         <div className="mx-auto flex w-full max-w-[720px] flex-col gap-8 pb-6 pt-2">
-          {chat.messages.map((m, index) =>
-            m.role === "user" ? (
+          {chat.messages.map((m, index) => (
+            <Fragment key={index}>
+            {m.role === "user" ? (
               <UserMessage
-                key={index}
                 lang={lang}
                 text={m.content}
                 isLast={index === lastUser}
@@ -216,7 +218,7 @@ export function Chat({
                 onOpenFile={(id) => void openFile(id)}
               />
             ) : (
-              <section key={index} className="group flex flex-col gap-3">
+              <section className="group flex flex-col gap-3">
                 <div className="flex items-center gap-2 text-[13px] font-medium">
                   <Sparkle size={16} className="text-[var(--accent)]" />
                   {t(lang, "assistant")}
@@ -238,22 +240,28 @@ export function Chat({
                   <AnswerActions lang={lang} text={m.content} stamp={m.created_at} />
                 </Answer>
               </section>
-            ),
-          )}
+            )}
+            {chat.checkpoint && index === chat.checkpoint.covered - 1 ? (
+              <Checkpoint lang={lang} point={chat.checkpoint} />
+            ) : null}
+            </Fragment>
+          ))}
 
-          {chat.busy ? (
+          {chat.compaction && (chat.stage === "compacting" || !chat.busy) ? (
+            <CompactionNotice lang={lang} run={chat.compaction} model={chat.model} elapsed={elapsed} />
+          ) : null}
+
+          {chat.stage === "compacting" && chat.stopping ? (
+            <p className="text-[12px] text-[var(--muted)]">{t(lang, "stopping")}</p>
+          ) : null}
+
+          {chat.busy && chat.stage !== "compacting" ? (
             <section className="flex flex-col gap-3" aria-live="polite">
               <div className="flex items-center gap-2 text-[13px] font-medium">
                 <Sparkle size={16} className="text-[var(--accent)]" />
                 {t(lang, "assistant")}
               </div>
-              {chat.stage === "compacting" ? (
-                <p className="text-[12px] text-[var(--muted)]">
-                  {fmt(t(lang, "compacting"), { model: chat.model, s: elapsed })}
-                </p>
-              ) : (
-                <TraceList steps={chat.trace} lang={lang} onOpen={setActive} />
-              )}
+              <TraceList steps={chat.trace} lang={lang} onOpen={setActive} />
               {chat.stopping ? <p className="text-[12px] text-[var(--muted)]">{t(lang, "stopping")}</p> : null}
             </section>
           ) : null}

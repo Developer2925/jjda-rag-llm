@@ -36,6 +36,30 @@ export type ContextUsage = {
   canCompact: boolean;
 };
 
+/** The chat's rolling summary: older messages up to `covered` are summarized. `fromPct`/`toPct` only exist for a compaction made this visit. */
+export type Checkpoint = {
+  covered: number;
+  at: string | null;
+  text: string;
+  fromPct?: number | null;
+  toPct?: number | null;
+  auto?: boolean;
+};
+
+/** A compaction in progress, or one that just finished (shown for a few seconds). */
+export type CompactionRun = {
+  phase: "running" | "done";
+  auto: boolean;
+  /** Context use when it started, and the share that triggers auto-compact. */
+  fromPct: number | null;
+  limitPct: number;
+  /** Estimated use after it finished. */
+  toPct: number | null;
+};
+
+const pctOf = (c: ContextUsage | null): number | null =>
+  c && c.used !== null ? Math.min(100, Math.round((c.used / c.limit) * 100)) : null;
+
 export type ChatState = {
   sessionId: string | null;
   messages: Message[];
@@ -55,6 +79,8 @@ export type ChatState = {
   /** Queued requests do not start by themselves (after a stop or an error). */
   paused: boolean;
   context: ContextUsage | null;
+  checkpoint: Checkpoint | null;
+  compaction: CompactionRun | null;
 };
 
 const EMPTY: ChatState = {
@@ -72,6 +98,8 @@ const EMPTY: ChatState = {
   stopped: false,
   paused: false,
   context: null,
+  checkpoint: null,
+  compaction: null,
 };
 
 /** Skill id out of a stored mode_used value such as "skill:fall_response". */
@@ -126,10 +154,12 @@ export function useChat(
   const sendRef = useRef<
     ((text: string, skillId: string | null, model: string) => Promise<void>) | null
   >(null);
-  const compactRef = useRef<((model: string) => Promise<CompactResult | null>) | null>(null);
+  const compactRef = useRef<((model: string, auto?: boolean) => Promise<CompactResult | null>) | null>(null);
+  const contextRef = useRef<ContextUsage | null>(null);
+  const doneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   /** Re-read the chat's context use for the ring. Never throws: the ring just keeps its last value. */
-  const refreshContext = useCallback(async () => {
+  const refreshContext = useCallback(async (extra?: { fromPct: number | null; auto: boolean }) => {
     const id = sessionRef.current;
     if (!id) return null;
     try {
@@ -142,7 +172,24 @@ export function useChat(
         compacted: d.compaction !== null,
         canCompact: d.user_messages >= 2,
       };
-      patch({ context });
+      contextRef.current = context;
+      const c = d.compaction;
+      setState((prev) => {
+        const same = c && prev.checkpoint && prev.checkpoint.covered === c.covered && prev.checkpoint.at === c.at;
+        const checkpoint: Checkpoint | null = c
+          ? {
+              covered: c.covered,
+              at: c.at,
+              text: c.text,
+              ...(extra
+                ? { fromPct: extra.fromPct, toPct: pctOf(context), auto: extra.auto }
+                : same
+                  ? { fromPct: prev.checkpoint!.fromPct, toPct: prev.checkpoint!.toPct, auto: prev.checkpoint!.auto }
+                  : {}),
+            }
+          : null;
+        return { ...prev, context, checkpoint };
+      });
       return context;
     } catch {
       return null;
@@ -209,7 +256,7 @@ export function useChat(
           ctx.canCompact &&
           autoCompactDue(ctx.used, ctx.limit, pct);
         // compact() settles on its own and then runs the queue.
-        if (due && !busyRef.current && (await compactRef.current?.(modelRef.current)) !== null) return;
+        if (due && !busyRef.current && (await compactRef.current?.(modelRef.current, true)) !== null) return;
         drain(outcome);
       })();
     },
@@ -246,6 +293,7 @@ export function useChat(
           ...prev,
           messages: [...kept, { role: "user", content: text, attachments: sent ?? [], created_at: new Date().toISOString() }],
           busy: true,
+          compaction: null,
           stage: "retrieving",
           trace: applyEvent([], "start", {}, Date.now(), model),
           startedAt: Date.now(),
@@ -319,6 +367,7 @@ export function useChat(
         outcome = "error";
         const code = err instanceof ApiError ? err.message : "";
         patch({
+          compaction: null,
           error:
             code === "busy"
               ? "busy"
@@ -336,9 +385,12 @@ export function useChat(
 
   /** Summarize older messages of the open chat. Same busy, stop and queue rules as a turn. */
   const compact = useCallback(
-    async (model: string): Promise<CompactResult | null> => {
+    async (model: string, auto = false): Promise<CompactResult | null> => {
       const id = sessionRef.current;
       if (!id || busyRef.current) return null;
+      if (doneTimer.current) clearTimeout(doneTimer.current);
+      const fromPct = pctOf(contextRef.current);
+      const limitPct = autoRef.current[model] ?? 0;
       busyRef.current = true;
       steerRef.current = false;
       modelRef.current = model;
@@ -347,6 +399,7 @@ export function useChat(
       patch({
         busy: true,
         stage: "compacting",
+        compaction: { phase: "running", auto, fromPct, limitPct, toPct: null },
         startedAt: Date.now(),
         error: null,
         stopping: false,
@@ -358,6 +411,14 @@ export function useChat(
       try {
         result = await compactSession(id, model, runId);
         if (result.stopped) outcome = "stopped";
+        if (result.compacted) {
+          // The checkpoint and the new (estimated) use come from the server, which is what a reload shows.
+          const ctx = await refreshContext({ fromPct, auto });
+          patch({ compaction: { phase: "done", auto, fromPct, limitPct, toPct: pctOf(ctx) } });
+          doneTimer.current = setTimeout(() => patch({ compaction: null }), 8000);
+        } else {
+          patch({ compaction: null });
+        }
       } catch (err) {
         outcome = "error";
         const code = err instanceof ApiError ? err.message : "";
@@ -370,7 +431,7 @@ export function useChat(
       }
       return result;
     },
-    [settle],
+    [settle, refreshContext],
   );
   compactRef.current = compact;
 
