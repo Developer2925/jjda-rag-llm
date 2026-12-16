@@ -639,7 +639,7 @@ async def api_upload(request: Request):
                     {"stage": event.get("stage") or "working", "detail": event.get("message", "")},
                 )
             elif state in ("skipped", "error"):
-                yield _sse(state, {"code": state, "detail": event.get("message", "")})
+                yield _sse(state, {"code": event.get("code") or state, "detail": event.get("message", "")})
             elif state == "done":
                 yield _sse("done", {"ok": True, "detail": event.get("message", "")})
 

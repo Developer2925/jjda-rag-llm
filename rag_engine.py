@@ -1,6 +1,6 @@
 """JJDA RAG — OCR, chunking, hybrid indexing and retrieval.
 
-Pipeline: yomitoku (page by page) -> Markdown -> header-aware Japanese chunks
+Pipeline: PDF text layer (yomitoku OCR only for scans) -> Markdown -> header-aware Japanese chunks
 -> bge-m3 dense + sparse -> Qdrant (RRF fusion, prefetch 30/30, top 20)
 -> bge-reranker-v2-m3 -> recency boost -> top 5.
 """
@@ -46,6 +46,7 @@ RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 CHUNK_MIN = 600
 CHUNK_MAX = 1000
 CHUNK_OVERLAP = 120
+SECTION_MIN = 200  # a heading section shorter than this merges into a neighbour
 EMBED_BATCH = 16
 PREFETCH_LIMIT = 30
 CANDIDATE_LIMIT = 20
@@ -452,6 +453,25 @@ def chunk_markdown(
         buffer.append(line)
     flush()
 
+    # shortcut: a merged chunk keeps the first heading as its title; upgrade if
+    # citations show the wrong title.
+    merged: List[Tuple[str, str]] = []
+    carry: Optional[Tuple[str, str]] = None
+    for title, text in sections:
+        if carry:
+            title, text = carry[0], carry[1] + "\n\n" + text
+            carry = None
+        if len(text) < SECTION_MIN:
+            carry = (title, text)
+        else:
+            merged.append((title, text))
+    if carry:
+        if merged:
+            merged[-1] = (merged[-1][0], merged[-1][1] + "\n\n" + carry[1])
+        else:
+            merged.append(carry)
+    sections = merged
+
     chunks: List[Dict[str, Any]] = []
     for title, text in sections:
         effective_title = title
@@ -548,6 +568,168 @@ def ocr_pdf(pdf_path: Path) -> List[Dict[str, Any]]:
             {"page": page_no, "markdown": str(markdown or ""), "device": device_used}
         )
     return results
+
+
+# Text-layer path: yomitoku weights are CC BY-NC-SA (non-commercial), so a PDF that
+# already carries text must never reach OCR.
+TEXT_PAGE_MIN_CHARS = 15  # below this a page is blank or a figure-only page
+TEXT_LAYER_MIN_SHARE = 0.8  # share of pages with text before we trust the layer
+HEADING_MIN_WEIGHT = 500  # font weight: body 420, captions 440-480, headings 520-660
+HEADING_MAX_CHARS = 60
+MAX_TEXT_LAYER_CHARS = 4_000_000  # per document; a real 1500-page volume is about 2M
+
+
+class TextLayerTooLarge(ValueError):
+    """The PDF's text layer is far larger than a journal volume."""
+_TEXT_SENTENCE_END = "。．！？!?"
+_D = "0-9０-９"
+# Running header of 日本歯科医師会雑誌 pages, e.g. "40 448 日本歯科医師会雑誌 Vol. 79 No. 6 20２6－9"
+# or "...20２6－9 447 39". pdfium glues it to the body, so it is cut out, not line-dropped.
+# Every quantifier is bounded so a page of hostile digit runs stays linear.
+_RUNNING_HEADER = re.compile(
+    rf"(?:[{_D}]{{1,4}}\s{{1,3}}[{_D}]{{1,4}}\s{{1,3}})?日本歯科医師会雑誌\s{{0,3}}Vol\.\s{{0,3}}[{_D}]{{1,4}}"
+    rf"\s{{0,3}}No\.\s{{0,3}}[{_D}]{{1,3}}\s{{0,3}}[{_D}]{{4}}\s{{0,3}}[－−‐-]\s{{0,3}}[{_D}]{{1,2}}"
+    rf"(?:\s{{1,3}}[{_D}]{{1,4}}\s{{1,3}}[{_D}]{{1,4}})?"
+)
+
+
+def _lines_to_markdown(items: List[Tuple[str, Optional[float]]]) -> str:
+    """items: (line, median char weight or None). Join column-wrapped lines, keep a
+    break after each sentence end, and turn short bold lines into '## ' headings.
+
+    shortcut: heading = bold + short + no sentence end; a bold label that fits that
+    shape becomes a heading too. Upgrade if titles come out wrong.
+    """
+    out, head = "", ""
+
+    def put_heading() -> None:
+        nonlocal out, head
+        if head:
+            out = (out.rstrip("\n") + "\n" if out else "") + "## " + head + "\n"
+            head = ""
+
+    for line, weight in items:
+        if (
+            weight is not None
+            and weight >= HEADING_MIN_WEIGHT
+            and len(line) <= HEADING_MAX_CHARS
+            and line[-1] not in _TEXT_SENTENCE_END
+        ):
+            head += line  # consecutive bold lines are one wrapped heading
+            continue
+        put_heading()
+        if out and not out.endswith("\n") and out[-1].isascii() and line[0].isascii():
+            out += " "  # keep spaces between Latin words wrapped across lines
+        out += line + ("\n" if line[-1] in _TEXT_SENTENCE_END else "")
+    put_heading()
+    return out.strip()
+
+
+def _join_wrapped(text: str) -> str:
+    """Plain text (no weights): cut running headers, join wrapped lines."""
+    lines = (ln.strip() for ln in _RUNNING_HEADER.sub("", text).splitlines())
+    return _lines_to_markdown([(ln, None) for ln in lines if ln])
+
+
+def _page_markdown(page: Any, budget: List[int]) -> str:
+    """One page: chars inside the page box only, with per-line font weight for headings."""
+    import ctypes
+    from statistics import median
+
+    import pypdfium2.raw as pdfium_raw
+
+    tp = page.get_textpage()
+    n = tp.count_chars()
+    budget[0] -= n
+    if budget[0] < 0:
+        raise TextLayerTooLarge("PDFのテキスト量が上限を超えています。")
+    txt = tp.get_text_range(0, n)
+    left, bottom, right, top = page.get_bbox()  # visible box; CropBox may be offset
+    # shortcut: chars beyond BMP shift pdfium's index, so weights are skipped then.
+    weighted = len(txt) == n
+    box = [ctypes.c_double() for _ in range(4)]
+    items: List[Tuple[str, Optional[float]]] = []
+    chars: List[str] = []
+    weights: List[int] = []
+
+    def flush() -> None:
+        line = "".join(chars)
+        w = weights
+        keep = [True] * len(line)
+        for m in _RUNNING_HEADER.finditer(line):
+            for i in range(m.start(), m.end()):
+                keep[i] = False
+        pairs = [(c, x) for c, x, k in zip(line, w, keep) if k]
+        text = "".join(c for c, _ in pairs).strip()
+        if text:
+            ws = [x for c, x in pairs if not c.isspace() and x > 0]
+            items.append((text, median(ws) if (weighted and ws) else None))
+        chars.clear()
+        weights.clear()
+
+    for i, ch in enumerate(txt):
+        if ch in "\r\n":
+            flush()
+            continue
+        if not pdfium_raw.FPDFText_GetCharBox(tp, i, *box):  # left, right, bottom, top
+            continue  # no geometry, so we cannot show it is visible: skip
+        cx, cy = (box[0].value + box[1].value) / 2, (box[2].value + box[3].value) / 2
+        if not (left <= cx <= right and bottom <= cy <= top):
+            continue  # off-page text is invisible to the reader: never index it
+        chars.append(ch)
+        weights.append(pdfium_raw.FPDFText_GetFontWeight(tp, i) if weighted else 0)
+    flush()
+    return _lines_to_markdown(items)
+
+
+def extract_text_layer(pdf_path: Path) -> Optional[List[Dict[str, Any]]]:
+    """Pages from the PDF's own text layer. None when it is a scan (or unreadable)."""
+    pdf = None
+    try:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        budget = [MAX_TEXT_LAYER_CHARS]
+        texts = [_page_markdown(pdf[i], budget) for i in range(len(pdf))]
+    except TextLayerTooLarge:
+        raise  # ingest reports it; falling back to OCR would only be slower
+    except Exception:  # noqa: BLE001 - OCR path reports unreadable files
+        return None
+    finally:
+        if pdf is not None:
+            pdf.close()
+    with_text = [t for t in texts if len(t) >= TEXT_PAGE_MIN_CHARS]
+    if not texts or len(with_text) / len(texts) < TEXT_LAYER_MIN_SHARE:
+        return None
+    return [
+        {"page": i + 1, "markdown": t, "device": "text"}
+        for i, t in enumerate(texts)
+        if len(t) >= TEXT_PAGE_MIN_CHARS
+    ]
+
+
+class OcrDisabled(RuntimeError):
+    """A scan needs OCR, and OCR is not enabled."""
+
+
+OCR_DISABLED_MESSAGE = (
+    "テキスト層のないPDF（スキャン）です。OCRに使う yomitoku は非商用ライセンス"
+    "（CC BY-NC-SA 4.0）のため、既定では無効です。ライセンスを確認したうえで、"
+    "環境変数 JJDA_ALLOW_OCR=1 を付けてサーバーを再起動すると有効になります。"
+)
+
+
+def ocr_enabled() -> bool:
+    """OCR (yomitoku, non-commercial licence) runs only when explicitly switched on."""
+    return os.environ.get("JJDA_ALLOW_OCR") == "1"
+
+
+def load_pages(pdf_path: Path) -> List[Dict[str, Any]]:
+    """Text layer first; OCR only for scans, and only when enabled."""
+    pages = extract_text_layer(pdf_path)
+    if pages is not None:
+        return pages
+    if not ocr_enabled():
+        raise OcrDisabled(OCR_DISABLED_MESSAGE)
+    return ocr_pdf(pdf_path)
 
 
 # ---------------------------------------------------------------------------
@@ -686,8 +868,8 @@ def _batch(items: List[Any], size: int) -> Iterable[List[Any]]:
 
 def ingest_pdf(
     pdf_path: Path,
-    volume: str,
-    issue: str,
+    volume: str = "",
+    issue: str = "",
     force: bool = False,
     source_filename: str = "",
 ) -> Iterable[Dict[str, Any]]:
@@ -705,12 +887,15 @@ def ingest_pdf(
         return
 
     free_ollama_ram()
-    yield {"status": "progress", "stage": "ocr", "message": "Ollamaを停止し、OCRを開始しました。"}
+    yield {"status": "progress", "stage": "ocr", "message": "Ollamaを停止し、本文の抽出を開始しました。"}
 
     try:
-        ocr_pages = ocr_pdf(pdf_path)
+        ocr_pages = load_pages(pdf_path)
+    except OcrDisabled as exc:
+        yield {"status": "error", "code": "ocr_disabled", "message": str(exc)}
+        return
     except Exception as exc:  # noqa: BLE001 - reported to staff in Japanese
-        yield {"status": "error", "message": f"OCRに失敗しました: {exc}"}
+        yield {"status": "error", "message": f"本文の抽出（OCR）に失敗しました: {exc}"}
         return
 
     cover_text = ocr_pages[0]["markdown"] if ocr_pages else ""

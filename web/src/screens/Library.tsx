@@ -31,6 +31,8 @@ export function Library({ lang, onChanged }: Props) {
   const [over, setOver] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const zone = useRef<HTMLDivElement>(null);
+  const depth = useRef(0); // dragenter/dragleave fire for every child; count them
 
   const refresh = useCallback(async () => {
     try {
@@ -79,7 +81,8 @@ export function Library({ lang, onChanged }: Props) {
             );
           } else if (event === "error") {
             failed = true;
-            setRejected({ name: file.name, reason: t(lang, "uploadRejectedBody") });
+            const key = data.code === "ocr_disabled" ? "ocrDisabledBody" : "uploadRejectedBody";
+            setRejected({ name: file.name, reason: t(lang, key) });
           } else if (event === "skipped") {
             toast(fmt(t(lang, "uploadSkipped"), { name: file.name }), { timeout: 4000 });
           } else if (event === "done" && data.ok === false) {
@@ -113,7 +116,62 @@ export function Library({ lang, onChanged }: Props) {
     onChanged();
   };
 
+  // The whole screen is the drop target. Outside it, a dropped file must not make the
+  // browser open the PDF and leave the app.
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+    const guard = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer && !zone.current?.contains(e.target as Node)) e.dataTransfer.dropEffect = "none";
+    };
+    const reset = () => {
+      depth.current = 0;
+      setOver(false);
+    };
+    window.addEventListener("dragover", guard);
+    window.addEventListener("drop", guard);
+    window.addEventListener("drop", reset);
+    window.addEventListener("dragend", reset);
+    return () => {
+      window.removeEventListener("dragover", guard);
+      window.removeEventListener("drop", guard);
+      window.removeEventListener("drop", reset);
+      window.removeEventListener("dragend", reset);
+    };
+  }, []);
+
+  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+  const busy = job !== null;
+
   return (
+    <div
+      ref={zone}
+      className="relative flex min-h-0 min-w-0 flex-1"
+      onDragEnter={(e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        depth.current += 1;
+        setOver(true);
+      }}
+      onDragOver={(e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = busy ? "none" : "copy";
+      }}
+      onDragLeave={(e) => {
+        if (!hasFiles(e)) return;
+        depth.current = Math.max(0, depth.current - 1);
+        if (depth.current === 0) setOver(false);
+      }}
+      onDrop={(e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        depth.current = 0;
+        setOver(false);
+        if (!busy && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
+      }}
+    >
     <main className="flex-1 overflow-y-auto bg-[var(--background)] px-6 py-12">
       <div className="mx-auto w-full max-w-[800px]">
         <h1 className="font-serif text-[36px] font-medium leading-[1.1] tracking-[-0.01em]">
@@ -125,16 +183,6 @@ export function Library({ lang, onChanged }: Props) {
           className={`mt-8 rounded-2xl border border-dashed ${
             over ? "border-[var(--accent)]" : "border-[var(--field-border)]"
           }`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setOver(true);
-          }}
-          onDragLeave={() => setOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setOver(false);
-            if (e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
-          }}
         >
           <Surface
             variant="secondary"
@@ -303,5 +351,23 @@ export function Library({ lang, onChanged }: Props) {
         </AlertDialog.Container>
       </AlertDialog.Backdrop>
     </main>
+
+    <div
+      aria-hidden="true"
+      className={`pointer-events-none absolute inset-3 z-10 grid place-items-center rounded-2xl border-2 border-dashed bg-background/90 transition-opacity duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none ${
+        over ? (busy ? "border-[var(--field-border)] opacity-100" : "border-[var(--accent)] opacity-100") : "border-transparent opacity-0"
+      }`}
+    >
+      <Surface
+        variant="default"
+        className={`flex flex-col items-center gap-3 rounded-2xl border border-[var(--border)] px-10 py-8 text-center transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transform-none ${
+          over ? "scale-100" : "scale-[0.98]"
+        }`}
+      >
+        <UploadSimple size={24} className={busy ? "text-[var(--muted)]" : "text-[var(--accent)]"} />
+        <p className="text-[15px] font-semibold">{t(lang, busy ? "dropBusy" : "dropOverlay")}</p>
+      </Surface>
+    </div>
+    </div>
   );
 }

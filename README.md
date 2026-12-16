@@ -100,8 +100,15 @@ ollama list   # qwen3:8b と qwen2.5:7b が必要
 
 ## 5. ライセンスに関する注意
 
-**yomitoku のライセンスは非商用限定の可能性があります。** 診療所（商用）での利用前に
-必ず上流のライセンスを確認してください。`BAAI/bge-m3` と `BAAI/bge-reranker-v2-m3` は
+**yomitoku のライセンスは CC BY-NC-SA 4.0（非商用限定）です。** 商用利用には MLism 社の別ライセンスが必要です。
+テキスト層を持つ PDF は yomitoku を使わずに取り込みます（スキャン PDF のみ OCR）。
+スキャン PDF の OCR は既定で**無効**です（取り込もうとすると、有効化の方法を示すメッセージで止まります）。
+MLism 社のライセンスを確認したうえで、環境変数を付けてサーバーを起動すると有効になります:
+
+```bash
+JJDA_ALLOW_OCR=1 HF_HUB_OFFLINE=1 .venv/bin/python server.py
+```
+`BAAI/bge-m3` と `BAAI/bge-reranker-v2-m3` は
 MIT ですが、配布条件は各自で確認してください。
 
 ## 6. 検証

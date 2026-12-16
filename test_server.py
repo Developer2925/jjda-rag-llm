@@ -108,6 +108,7 @@ class FakeMDB:
 
 class FakeRAG:
     empty = False
+    ocr_blocked = False
 
     def hybrid_search(self, query, top_k=5, affected_party_filter="all", recency_boost=0.0):
         if self.empty:
@@ -146,7 +147,10 @@ class FakeRAG:
     def validate_and_store_pdf(self, filename, data):
         return Path("/tmp/stored.pdf"), "hash123", filename
 
-    def ingest_pdf(self, path, volume="", issue="", force=False, source_filename=""):
+    def ingest_pdf(self, pdf_path, volume="", issue="", force=False, source_filename=""):  # mirrors rag_engine; check u guards it
+        if self.ocr_blocked:
+            yield {"status": "error", "code": "ocr_disabled", "message": "blocked"}
+            return
         yield {"status": "progress", "stage": "ocr", "message": "page 1"}
         yield {"status": "done", "message": "registered", "chunks": 2}
 
@@ -487,6 +491,65 @@ def _():
     assert getattr(server.mdb, "ollama_calls", 0) == 0, "model was called without sources"
     assert "該当" in answer, answer
     assert [n for n, _ in events][-1] == "done", events
+
+
+@check("t. A blocked OCR fallback reaches the client as code ocr_disabled")
+def _():
+    server, client = fresh_client()
+    server.rag.ocr_blocked = True
+    r = client.post(
+        "/api/upload",
+        files={"file": ("scan.pdf", b"%PDF-1.4 small", "application/pdf")},
+        headers=ORIGIN,
+    )
+    assert r.status_code == 200, r.status_code
+    err = next((d for n, d in sse_events(r.text) if n == "error"), None)
+    assert err and err["code"] == "ocr_disabled", sse_events(r.text)
+
+
+@check("u. Every rag/mdb/studio call in server.py fits the real function signature")
+def _():
+    import ast, inspect
+    import memory_db, rag_engine, studio_engine
+
+    real = {"rag": rag_engine, "mdb": memory_db, "studio": studio_engine}
+    tree = ast.parse(Path(__file__).with_name("server.py").read_text(encoding="utf-8"))
+    problems, seen = [], 0
+
+    def target(node):
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in real
+        )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if target(node.func):
+            owner, name, args = node.func.value.id, node.func.attr, node.args
+        elif (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "run_in_threadpool"
+            and node.args
+            and target(node.args[0])
+        ):
+            owner, name, args = node.args[0].value.id, node.args[0].attr, node.args[1:]
+        else:
+            continue
+        if any(isinstance(a, ast.Starred) for a in args) or any(k.arg is None for k in node.keywords):
+            continue  # cannot count statically
+        fn = getattr(real[owner], name, None)
+        if fn is None:
+            problems.append(f"{owner}.{name} does not exist (server.py:{node.lineno})")
+            continue
+        seen += 1
+        try:
+            inspect.signature(fn).bind(*[None] * len(args), **{k.arg: None for k in node.keywords})
+        except TypeError as exc:
+            problems.append(f"{owner}.{name} (server.py:{node.lineno}): {exc}")
+    assert seen > 15, f"AST walk found only {seen} calls"
+    assert not problems, problems
 
 
 def main():
