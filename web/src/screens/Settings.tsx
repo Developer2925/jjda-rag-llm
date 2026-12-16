@@ -19,8 +19,8 @@ import { StoragePanel } from "../components/StoragePanel";
 import type { ThemeMode } from "../components/Sidebar";
 import { Scroll } from "../components/Scroll";
 import { SEG, SEG_ICON } from "../components/seg";
-import { PALETTES, type Palette, type PaletteId } from "../palettes";
-import { PaletteFixer } from "../components/PaletteFixer";
+import type { Palette, PaletteId } from "../palettes";
+import { PaletteDelete, PaletteFixer } from "../components/PaletteFixer";
 
 type Props = {
   lang: Lang;
@@ -28,6 +28,9 @@ type Props = {
   onLang: (lang: Lang) => void;
   onTheme: (theme: ThemeMode) => void;
   palette: PaletteId;
+  palettes: Palette[];
+  /** The user saved or deleted a palette: reload the list. */
+  onPalettesChanged: () => Promise<void>;
   /** True while a palette's stylesheet is loading; the app shows a loader over everything. */
   paletteBusy: boolean;
   onPalette: (palette: PaletteId) => void;
@@ -82,6 +85,8 @@ export function Settings({
   onLang,
   onTheme,
   palette,
+  palettes,
+  onPalettesChanged,
   paletteBusy,
   onPalette,
   status,
@@ -142,20 +147,26 @@ export function Settings({
             <Tabs.Panel id="general">
               <Rows>
                 <Row label={t(lang, "langLabel")} help={t(lang, "settingsLangHelp")}>
-                  <ToggleButtonGroup
-                    selectionMode="single"
-                    disallowEmptySelection
-                    selectedKeys={[lang]}
-                    onSelectionChange={(keys) => {
-                      const key = firstKey(keys);
+                  <Select
+                    variant="secondary"
+                    aria-label={t(lang, "langLabel")}
+                    selectedKey={lang}
+                    onSelectionChange={(key) => {
                       if (key === "en" || key === "ja") onLang(key);
                     }}
-                    aria-label={t(lang, "langLabel")}
-                    className="w-fit gap-0.5 rounded-lg bg-default p-0.5"
+                    className="w-56 max-w-full"
                   >
-                    <ToggleButton id="en" className={SEG}>English</ToggleButton>
-                    <ToggleButton id="ja" className={SEG}>日本語</ToggleButton>
-                  </ToggleButtonGroup>
+                    <Select.Trigger>
+                      <Select.Value />
+                      <Select.Indicator />
+                    </Select.Trigger>
+                    <Select.Popover>
+                      <ListBox>
+                        <ListBox.Item id="en" textValue="English">English</ListBox.Item>
+                        <ListBox.Item id="ja" textValue="日本語">日本語</ListBox.Item>
+                      </ListBox>
+                    </Select.Popover>
+                  </Select>
                 </Row>
                 <Row label={t(lang, "themeLabel")} help={t(lang, "settingsThemeHelp")}>
                   <ToggleButtonGroup
@@ -188,14 +199,14 @@ export function Settings({
                     selectedKey={palette}
                     isDisabled={paletteBusy}
                     onSelectionChange={(key) => {
-                      if (key != null && PALETTES.some((p) => p.id === key)) onPalette(String(key));
+                      if (key != null && palettes.some((p) => p.id === key)) onPalette(String(key));
                     }}
                     className="w-56 max-w-full"
                   >
                     <Select.Trigger>
                       <Select.Value className="truncate">
                         {() => {
-                          const cur = PALETTES.find((p) => p.id === palette) ?? PALETTES[0];
+                          const cur = palettes.find((p) => p.id === palette) ?? palettes[0];
                           return <PaletteOption p={cur} lang={lang} />;
                         }}
                       </Select.Value>
@@ -203,7 +214,7 @@ export function Settings({
                     </Select.Trigger>
                     <Select.Popover>
                       <ListBox className="max-h-72 overflow-y-auto">
-                        {PALETTES.map((p) => (
+                        {palettes.map((p) => (
                           <ListBox.Item key={p.id} id={p.id} textValue={p.label[lang]}>
                             <PaletteOption p={p} lang={lang} />
                           </ListBox.Item>
@@ -211,7 +222,10 @@ export function Settings({
                       </ListBox>
                     </Select.Popover>
                   </Select>
-                  <PaletteFixer lang={lang} />
+                  {palettes.find((p) => p.id === palette)?.custom ? (
+                    <PaletteDelete lang={lang} id={palette} current={palette} onPalette={onPalette} onChanged={onPalettesChanged} />
+                  ) : null}
+                  <PaletteFixer lang={lang} palettes={palettes} palette={palette} onPalette={onPalette} onChanged={onPalettesChanged} />
                   </div>
                 </Row>
                 <Row label={t(lang, "setPanelLabel")} help={t(lang, "setPanelHelp")}>

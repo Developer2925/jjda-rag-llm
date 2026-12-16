@@ -1514,6 +1514,50 @@ def _():
         server.HEAVY_LOCK.release()
 
 
+@check("z24. Custom palettes: list, save, overwrite, delete; Origin needed; bad ids and css refused; 50-file cap; stray files ignored")
+def _():
+    import tempfile
+    from pathlib import Path
+    server, client = fresh_client()
+    tmp = Path(tempfile.mkdtemp())
+    server.PALETTE_DIR = tmp / "palettes"  # not created yet: the first save makes it
+    assert client.get("/api/palettes").json() == {"items": []}
+    css = 'html[data-palette="sea"] { --accent: #123456; }'
+    assert client.put("/api/palettes/sea", json={"css": css}).status_code == 403
+    assert client.delete("/api/palettes/sea").status_code == 403
+    r = client.put("/api/palettes/sea", json={"css": css}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json() == {"id": "sea"}, r.text
+    assert (server.PALETTE_DIR / "sea.css").read_text() == css
+    assert [p.name for p in server.PALETTE_DIR.iterdir()] == ["sea.css"], "no temp file left behind"
+    client.put("/api/palettes/sea", json={"css": css + " "}, headers=ORIGIN)
+    (server.PALETTE_DIR / "stray.txt").write_text("x")
+    (server.PALETTE_DIR / "Bad Name.css").write_text("x")
+    (server.PALETTE_DIR / "huge.css").write_text("x" * 20001)
+    client.put("/api/palettes/zen-2", json={"css": "b"}, headers=ORIGIN)
+    (tmp / "secret.txt").write_text("not a palette")
+    (server.PALETTE_DIR / "link.css").symlink_to(tmp / "secret.txt")  # a planted link must not expose another file
+    items = client.get("/api/palettes").json()["items"]
+    assert [(i["id"], i["css"]) for i in items] == [("sea", css + " "), ("zen-2", "b")], items
+    assert all(isinstance(i["modified"], (int, float)) and i["modified"] > 1e9 for i in items), items  # for "keep the newest"
+    for bad_id in ("clay", "A", "a b", "-x", "x" * 25, "_t", "a.b"):
+        assert client.put(f"/api/palettes/{bad_id}", json={"css": css}, headers=ORIGIN).status_code == 400, bad_id
+    assert client.put("/api/palettes/..%2Fevil", json={"css": css}, headers=ORIGIN).status_code in (400, 404)
+    assert not (tmp / "evil.css").exists() and not any(tmp.glob("*.css"))
+    for bad in ({"css": 5}, {"css": ""}, {"css": "x" * 20001}, {"css": "a\x00b"}, {}):
+        assert client.put("/api/palettes/ok", json=bad, headers=ORIGIN).status_code == 400, bad
+    assert client.put("/api/palettes/ok", content=b"x", headers=ORIGIN).status_code == 400
+    for i in range(46):  # sea, zen-2, huge.css and link.css (valid names) already count: 50 in all after p45
+        r = client.put(f"/api/palettes/p{i}", json={"css": "c"}, headers=ORIGIN)
+        assert r.status_code == 200, (i, r.status_code, r.text)
+    r = client.put("/api/palettes/one-too-many", json={"css": "c"}, headers=ORIGIN)
+    assert (r.status_code, r.json()["error"]) == (409, "too_many"), r.text
+    assert client.put("/api/palettes/p1", json={"css": "again"}, headers=ORIGIN).status_code == 200, "overwrite is not a new palette"
+    assert client.delete("/api/palettes/sea", headers=ORIGIN).json() == {"deleted": "sea"}
+    assert not (server.PALETTE_DIR / "sea.css").exists()
+    assert client.delete("/api/palettes/sea", headers=ORIGIN).status_code == 404
+    assert client.delete("/api/palettes/clay", headers=ORIGIN).status_code == 400
+
+
 def main():
     failed = [name for name, ok, _ in RESULTS if not ok]
     print()

@@ -14,4 +14,4 @@ const show = () =>
       <App />
     </StrictMode>,
   );
-applyPalette(readPalette()).then(show, show);
+applyPalette(readPalette(), false).then(show, show);

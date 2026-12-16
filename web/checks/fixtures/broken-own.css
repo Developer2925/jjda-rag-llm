@@ -1,0 +1,18 @@
+/* Wrong selector, rgb()/hsl()/names instead of hex, misnamed and missing tokens. The model has to repair this. */
+:root {
+  --bg: rgb(246, 244, 238);
+  --text: #26302b;
+  --primary: seagreen;
+  --surface: white;
+  --surface-foreground: #26302b;
+  --muted: hsl(150, 8%, 38%);
+  --border: #d8dcd5;
+  --danger: #a32a2a;
+}
+.dark {
+  --bg: #121815;
+  --text: #dfe6e1;
+  --primary: #7fcf9e;
+  --surface: #1a221e;
+  --muted: #9bb0a3;
+}

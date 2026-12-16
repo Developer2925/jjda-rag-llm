@@ -32,7 +32,7 @@ import { t, type Lang } from "./i18n";
 import { formatRoute, parseRoute, type Route } from "./route";
 import { useChat } from "./useChat";
 import { Scroll } from "./components/Scroll";
-import { applyPalette, readPalette, type PaletteId } from "./palettes";
+import { applyPalette, chosenPalette, listPalettes, readPalette, refreshCustom, type Palette, type PaletteId } from "./palettes";
 
 const THEME_KEY = "jjda.theme";
 const LANG_KEY = "jjda.lang";
@@ -60,6 +60,7 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
   const [palette, setPalette] = useState<PaletteId>(readPalette);
   const [paletteBusy, setPaletteBusy] = useState(false);
+  const [palettes, setPalettes] = useState<Palette[]>(listPalettes);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
   const view = route.view;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -138,6 +139,19 @@ export default function App() {
       (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
     document.documentElement.classList.toggle("dark", dark);
   }, [theme]);
+
+  // The user's own palettes come from the server. If the saved one is gone (deleted elsewhere), fall back to the default.
+  useEffect(() => {
+    void refreshCustom().then((list) => {
+      setPalettes(list);
+      // A saved palette that was a built-in before (or whose cache is gone) comes back once the list has loaded.
+      const want = chosenPalette();
+      const to = want && list.some((p) => p.id === want) ? want : list.some((p) => p.id === palette) ? palette : "clay";
+      if (to === palette) return;
+      void applyPalette(to).then(() => setPalette(to));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Switch palette: show the loader until the stylesheet is in, and for at least 400 ms so it reads as a step.
   const changePalette = useCallback(
@@ -347,6 +361,8 @@ export default function App() {
               onLang={setLang}
               onTheme={setTheme}
               palette={palette}
+              palettes={palettes}
+              onPalettesChanged={() => refreshCustom().then(setPalettes)}
               paletteBusy={paletteBusy}
               onPalette={(id) => void changePalette(id)}
               status={status}

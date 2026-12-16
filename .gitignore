@@ -5,6 +5,7 @@ chat_sessions.db-wal
 chat_sessions.db-shm
 qdrant_db/
 data/
+/palettes/
 hf_cache/
 streamlit.log
 pip_install.log

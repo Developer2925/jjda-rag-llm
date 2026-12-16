@@ -195,6 +195,10 @@ export const setOcr = (enabled: boolean, acknowledge = false) =>
 /** Ask the local model to correct a palette file. The reply is untrusted: the caller lints it before use. */
 export const repairPaletteCss = async (id: string, css: string, errors: string[], tokens: readonly string[]) =>
   (await request<{ css: string }>("POST", "/api/palette/repair", { id, css, errors, tokens })).css;
+export type CustomPalette = { id: string; css: string; modified?: number };
+export const listCustomPalettes = async () => (await request<{ items: CustomPalette[] }>("GET", "/api/palettes")).items ?? [];
+export const saveCustomPalette = (id: string, css: string) => request<{ id: string }>("PUT", `/api/palettes/${id}`, { css });
+export const deleteCustomPalette = (id: string) => request<{ deleted: string }>("DELETE", `/api/palettes/${id}`);
 export const getStatus = () => request<Status>("GET", "/api/status");
 export const listSkills = async () =>
   (await request<{ items: Skill[] }>("GET", "/api/skills")).items ?? [];

@@ -34,8 +34,8 @@ function parseBlocks(raw: string): { blocks: Block[]; clean: string } {
   return { blocks, clean };
 }
 
-const light = (id: string) => `html[data-palette="${id}"]`;
-const dark = (id: string) => `html[data-palette="${id}"].dark`;
+export const light = (id: string) => `html[data-palette="${id}"]`;
+export const dark = (id: string) => `html[data-palette="${id}"].dark`;
 
 function lum(hex: string): number {
   let h = hex.slice(1);
@@ -51,7 +51,7 @@ export function contrast(a: string, b: string): number {
   return (x + 0.05) / (y + 0.05);
 }
 
-const PAIRS: [string, string, number][] = [
+export const PAIRS: [string, string, number][] = [
   ["foreground", "background", 4.5],
   ["surface-foreground", "surface", 4.5],
   ["overlay-foreground", "overlay", 4.5],
@@ -60,6 +60,27 @@ const PAIRS: [string, string, number][] = [
   ["sidebar-foreground", "sidebar", 4.5],
   ["link", "background", 4.5],
   ["muted", "background", 3],
+  ["field-placeholder", "field-background", 3],
+  ["success", "background", 3],
+  ["warning", "background", 3],
+  ["danger", "background", 3],
+];
+
+/** [hue 0-360, saturation 0-1] of a hex colour. */
+function hueSat(hex: string): [number, number] {
+  let h = hex.slice(1, 7);
+  if (hex.length === 4) h = [...hex.slice(1)].map((c) => c + c).join("");
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  if (d === 0) return [0, 0];
+  const hue = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [hue * 60, d / (1 - Math.abs(max + min - 1))];
+}
+// Status colours must look like their name; a neutral or wrong-hue one (a model renaming shadcn tokens) is a meaning error.
+const LOOKS: [string, string, (h: number) => boolean][] = [
+  ["success", "green", (h) => h >= 70 && h <= 175],
+  ["warning", "amber", (h) => h >= 20 && h <= 65],
+  ["danger", "red", (h) => h <= 20 || h >= 335],
 ];
 
 /** errors: the file will not work as a palette. warnings: it works but some text is hard to read. */
@@ -99,6 +120,15 @@ export function lintPalette(id: string, raw: string): { errors: string[]; warnin
         const ratio = contrast(a, c);
         if (ratio < min) warnings.push(`${mode}: ${fg} on ${bg} is ${ratio.toFixed(1)}:1 (aim for ${min}:1)`);
       }
+    }
+    const [acc, bgc] = [b.decls.get("accent"), b.decls.get("background")];
+    if (acc && bgc && HEX.test(acc) && HEX.test(bgc) && contrast(acc, bgc) < 1.5)
+      warnings.push(`${mode}: accent barely differs from background, so buttons and highlights would disappear`);
+    for (const [name, word, ok] of LOOKS) {
+      const v = b.decls.get(name);
+      if (!v || !HEX.test(v)) continue;
+      const [hue, sat] = hueSat(v);
+      if (sat < 0.2 || !ok(hue)) warnings.push(`${mode}: ${name} should look ${word} (it is ${v})`);
     }
   }
   return { errors, warnings };
