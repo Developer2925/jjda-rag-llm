@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, Drawer, Toast } from "@heroui/react";
+import { Button, Drawer, Toast, toast } from "@heroui/react";
 import { List } from "@phosphor-icons/react";
 import { Sidebar, type ThemeMode, type View } from "./components/Sidebar";
 import { Agents } from "./screens/Agents";
@@ -143,6 +143,18 @@ export default function App() {
   const go = (next: View) =>
     navigate({ view: next, sessionId: next === "chat" ? activeId : null });
 
+  const compactNow = async () => {
+    try {
+      const result = await chat.compact(chat.state.model);
+      if (result?.compacted) toast(t(lang, "compactDone"), { timeout: 3000 });
+      else if (result?.reason === "too_short") toast(t(lang, "compactNothing"), { timeout: 3000 });
+      else if (result?.stopped) return;
+      else if (result === null) return;
+    } catch {
+      toast(t(lang, "compactFailed"), { variant: "danger", timeout: 4000 });
+    }
+  };
+
   const sendFromHome = (text: string, skillId: string | null, model: string) => {
     void chat.send(text, skillId, model);
   };
@@ -217,7 +229,19 @@ export default function App() {
               chat={chat.state}
               title={title}
               skillName={skillName}
-              onSend={(text, replace) => void chat.send(text, chat.state.skillId, chat.state.model, replace)}
+              onSend={(text, replace) =>
+                replace
+                  ? void chat.send(text, chat.state.skillId, chat.state.model, true)
+                  : chat.submit(text, chat.state.skillId, chat.state.model)
+              }
+              onSteer={(text) => chat.submit(text, chat.state.skillId, chat.state.model, true)}
+              onStop={chat.stop}
+              onSteerQueued={chat.steerQueued}
+              onUnqueue={chat.unqueue}
+              onResume={chat.resume}
+              autoK={chat.autoK}
+              onAutoK={chat.setAutoK}
+              onCompact={() => void compactNow()}
               onOpenLibrary={() => go("library")}
               panelOpen={panelOpen}
               onPanel={setPanelOpen}

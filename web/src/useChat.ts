@@ -2,12 +2,43 @@ import { useCallback, useRef, useState } from "react";
 import {
   ApiError,
   chat,
+  compactSession,
   getMessages,
+  getSessionDetails,
+  stopChat,
   type Citation,
+  type CompactResult,
   type Message,
 } from "./api";
 
 export type ChatError = "offline" | "busy" | "too_long" | "fail";
+
+/** A request waiting for the running task to end. Skill and model are fixed when it is queued. */
+export type QueueItem = {
+  id: string;
+  text: string;
+  skillId: string | null;
+  model: string;
+};
+
+/** What the context ring shows. `estimated` is true right after a compaction, before the next answer measures it. */
+export type ContextUsage = {
+  used: number | null;
+  limit: number;
+  estimated: boolean;
+  compacted: boolean;
+  /** A request older than the newest one exists, so there is something to summarize. */
+  canCompact: boolean;
+};
+
+const AUTO_KEY = "jjda.autocompact";
+/** Auto-compact thresholds offered in the ring, in thousands of tokens. 0 is off. */
+export const AUTO_COMPACT_OPTIONS = [0, 3, 4, 5, 6, 7] as const;
+
+function loadAuto(): number {
+  const n = Number(localStorage.getItem(AUTO_KEY));
+  return (AUTO_COMPACT_OPTIONS as readonly number[]).includes(n) ? n : 0;
+}
 
 export type ChatState = {
   sessionId: string | null;
@@ -18,6 +49,14 @@ export type ChatState = {
   error: ChatError | null;
   skillId: string | null;
   model: string;
+  queue: QueueItem[];
+  /** Stop was pressed; waiting for the server to end the run. */
+  stopping: boolean;
+  /** The last run was stopped: its request has no answer. */
+  stopped: boolean;
+  /** Queued requests do not start by themselves (after a stop or an error). */
+  paused: boolean;
+  context: ContextUsage | null;
 };
 
 const EMPTY: ChatState = {
@@ -29,6 +68,11 @@ const EMPTY: ChatState = {
   error: null,
   skillId: null,
   model: "qwen3:8b",
+  queue: [],
+  stopping: false,
+  stopped: false,
+  paused: false,
+  context: null,
 };
 
 /** Skill id out of a stored mode_used value such as "skill:fall_response". */
@@ -42,9 +86,99 @@ export function useChat(onSessionsChanged: () => void) {
   const [state, setState] = useState<ChatState>(EMPTY);
   const sessionRef = useRef<string | null>(null);
   const busyRef = useRef(false);
+  const queueRef = useRef<QueueItem[]>([]);
+  const pausedRef = useRef(false);
+  const steerRef = useRef(false);
+  const runRef = useRef<string | undefined>(undefined);
+  const nextId = useRef(0);
+  const modelRef = useRef(EMPTY.model);
+  const [autoK, setAutoKState] = useState(loadAuto);
+  const autoRef = useRef(autoK);
+  const setAutoK = useCallback((k: number) => {
+    autoRef.current = k;
+    setAutoKState(k);
+    localStorage.setItem(AUTO_KEY, String(k));
+  }, []);
+
+  const setQueue = (queue: QueueItem[]) => {
+    queueRef.current = queue;
+    setState((prev) => ({ ...prev, queue }));
+  };
+  const setPaused = (paused: boolean) => {
+    pausedRef.current = paused;
+    setState((prev) => ({ ...prev, paused }));
+  };
 
   const patch = (next: Partial<ChatState>) =>
     setState((prev) => ({ ...prev, ...next }));
+  const sendRef = useRef<
+    ((text: string, skillId: string | null, model: string) => Promise<void>) | null
+  >(null);
+  const compactRef = useRef<((model: string) => Promise<CompactResult | null>) | null>(null);
+
+  /** Re-read the chat's context use for the ring. Never throws: the ring just keeps its last value. */
+  const refreshContext = useCallback(async () => {
+    const id = sessionRef.current;
+    if (!id) return null;
+    try {
+      const d = await getSessionDetails(id);
+      if (sessionRef.current !== id) return null;
+      const context: ContextUsage = {
+        used: d.context_used,
+        limit: d.context_limit,
+        estimated: d.context_estimated,
+        compacted: d.compaction !== null,
+        canCompact: d.user_messages >= 2,
+      };
+      patch({ context });
+      return context;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  /** Start the next queued request, if one may start now. */
+  const drain = (outcome: "ok" | "stopped" | "error") => {
+    const next = queueRef.current[0];
+    if (
+      next &&
+      !busyRef.current &&
+      (steerRef.current || (outcome === "ok" && !pausedRef.current))
+    ) {
+      steerRef.current = false;
+      setQueue(queueRef.current.slice(1));
+      void sendRef.current?.(next.text, next.skillId, next.model);
+    }
+  };
+
+  /** End of any run: free the busy flag, refresh the ring, auto-compact if due, then run the queue. */
+  const settle = useCallback(
+    (outcome: "ok" | "stopped" | "error", canAuto = true) => {
+      busyRef.current = false;
+      patch({ busy: false, stage: null, startedAt: null, stopping: false });
+      onSessionsChanged();
+      // A failed run pauses the queue so one error does not fire the rest blindly.
+      if (outcome === "error") setPaused(true);
+      void (async () => {
+        const ctx = await refreshContext();
+        const limit = autoRef.current * 1000;
+        // Only after a turn: a compaction must not trigger another one.
+        const due =
+          canAuto &&
+          outcome === "ok" &&
+          !steerRef.current &&
+          limit > 0 &&
+          ctx !== null &&
+          ctx.used !== null &&
+          ctx.canCompact &&
+          ctx.used >= limit;
+        // compact() settles on its own and then runs the queue.
+        if (due && !busyRef.current && (await compactRef.current?.(modelRef.current)) !== null) return;
+        drain(outcome);
+      })();
+    },
+    [onSessionsChanged, refreshContext],
+  );
 
   const send = useCallback(
     async (
@@ -55,7 +189,13 @@ export function useChat(onSessionsChanged: () => void) {
     ) => {
       if (busyRef.current) return;
       busyRef.current = true;
+      modelRef.current = model;
       let citations: Citation[] = [];
+      let outcome: "ok" | "stopped" | "error" = "ok";
+      const runId = crypto.randomUUID();
+      runRef.current = runId;
+      steerRef.current = false;
+      setPaused(false); // a request sent on purpose resumes a paused queue
       setState((prev) => {
         // The server drops the last request and what followed it; mirror that on screen.
         const lastUser = prev.messages.map((m) => m.role).lastIndexOf("user");
@@ -70,6 +210,8 @@ export function useChat(onSessionsChanged: () => void) {
           stage: "retrieving",
           startedAt: Date.now(),
           error: null,
+          stopping: false,
+          stopped: false,
           skillId,
           model,
         };
@@ -82,6 +224,7 @@ export function useChat(onSessionsChanged: () => void) {
             skill_id: skillId,
             session_id: sessionRef.current,
             replace_last: replaceLast || undefined,
+            run_id: runId,
           },
           ({ event, data }) => {
             if (event === "status") patch({ stage: String(data.stage ?? "") });
@@ -99,11 +242,15 @@ export function useChat(onSessionsChanged: () => void) {
                   },
                 ],
               }));
-            else if (event === "error")
+            else if (event === "error") {
+              outcome = "error";
               patch({
                 error: data.code === "model_unavailable" ? "offline" : "fail",
               });
-            else if (event === "done") {
+            } else if (event === "stopped") {
+              outcome = "stopped";
+              patch({ stopped: true });
+            } else if (event === "done") {
               sessionRef.current = String(
                 data.session_id ?? sessionRef.current ?? "",
               );
@@ -112,6 +259,7 @@ export function useChat(onSessionsChanged: () => void) {
           },
         );
       } catch (err) {
+        outcome = "error";
         const code = err instanceof ApiError ? err.message : "";
         patch({
           error:
@@ -122,15 +270,124 @@ export function useChat(onSessionsChanged: () => void) {
                 : "fail",
         });
       } finally {
-        busyRef.current = false;
-        patch({ busy: false, stage: null, startedAt: null });
-        onSessionsChanged();
+        settle(outcome);
       }
     },
-    [onSessionsChanged],
+    [settle],
+  );
+  sendRef.current = send;
+
+  /** Summarize older messages of the open chat. Same busy, stop and queue rules as a turn. */
+  const compact = useCallback(
+    async (model: string): Promise<CompactResult | null> => {
+      const id = sessionRef.current;
+      if (!id || busyRef.current) return null;
+      busyRef.current = true;
+      steerRef.current = false;
+      modelRef.current = model;
+      const runId = crypto.randomUUID();
+      runRef.current = runId;
+      patch({
+        busy: true,
+        stage: "compacting",
+        startedAt: Date.now(),
+        error: null,
+        stopping: false,
+        stopped: false,
+        model,
+      });
+      let outcome: "ok" | "stopped" | "error" = "ok";
+      let result: CompactResult | null = null;
+      try {
+        result = await compactSession(id, model, runId);
+        if (result.stopped) outcome = "stopped";
+      } catch (err) {
+        outcome = "error";
+        const code = err instanceof ApiError ? err.message : "";
+        patch({
+          error:
+            code === "busy" ? "busy" : code === "model_unavailable" ? "offline" : "fail",
+        });
+      } finally {
+        settle(outcome, false);
+      }
+      return result;
+    },
+    [settle],
+  );
+  compactRef.current = compact;
+
+  /** Send now when idle. While a task runs, queue it, or with `steer` stop the task and run this next. */
+  const submit = useCallback(
+    (text: string, skillId: string | null, model: string, steer = false) => {
+      if (!busyRef.current) {
+        void send(text, skillId, model);
+        return;
+      }
+      nextId.current += 1;
+      const item: QueueItem = {
+        id: `q${nextId.current}`,
+        text,
+        skillId,
+        model,
+      };
+      if (!steer) {
+        setQueue([...queueRef.current, item]);
+        return;
+      }
+      setQueue([item, ...queueRef.current]);
+      requestSteer();
+    },
+    [send],
   );
 
+  const requestSteer = () => {
+    steerRef.current = true;
+    setPaused(false);
+    patch({ stopping: true });
+    void stopChat(runRef.current).catch(() => undefined);
+  };
+
+  /** Stop the running task. Queued requests stay but wait (paused). */
+  const stop = useCallback(() => {
+    if (!busyRef.current) return;
+    steerRef.current = false;
+    setPaused(true);
+    patch({ stopping: true });
+    void stopChat(runRef.current).catch(() => undefined);
+  }, []);
+
+  /** Run a queued request now: stop the task, then this one goes first. */
+  const steerQueued = useCallback(
+    (id: string) => {
+      const item = queueRef.current.find((q) => q.id === id);
+      if (!item) return;
+      setQueue([item, ...queueRef.current.filter((q) => q.id !== id)]);
+      if (busyRef.current) requestSteer();
+      else {
+        setQueue(queueRef.current.slice(1));
+        void send(item.text, item.skillId, item.model);
+      }
+    },
+    [send],
+  );
+
+  const unqueue = useCallback((id: string) => {
+    setQueue(queueRef.current.filter((q) => q.id !== id));
+  }, []);
+
+  const resume = useCallback(() => {
+    setPaused(false);
+    const next = queueRef.current[0];
+    if (next && !busyRef.current) {
+      setQueue(queueRef.current.slice(1));
+      void send(next.text, next.skillId, next.model);
+    }
+  }, [send]);
+
   const open = useCallback(async (id: string) => {
+    queueRef.current = [];
+    pausedRef.current = false;
     sessionRef.current = id;
     const messages = await getMessages(id);
     setState({
@@ -139,13 +396,29 @@ export function useChat(onSessionsChanged: () => void) {
       messages,
       skillId: skillFromMessages(messages),
     });
+    void refreshContext();
     return messages.length;
-  }, []);
+  }, [refreshContext]);
 
   const reset = useCallback(() => {
+    queueRef.current = [];
+    pausedRef.current = false;
     sessionRef.current = null;
     setState(EMPTY);
   }, []);
 
-  return { state, send, open, reset };
+  return {
+    state,
+    send,
+    compact,
+    autoK,
+    setAutoK,
+    submit,
+    stop,
+    steerQueued,
+    unqueue,
+    resume,
+    open,
+    reset,
+  };
 }

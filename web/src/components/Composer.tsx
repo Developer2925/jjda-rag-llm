@@ -1,8 +1,21 @@
-import { Button, ListBox, Select, Surface, TextArea, TextField, Tooltip } from "@heroui/react";
-import { ArrowUp } from "@phosphor-icons/react";
+import type { ReactNode } from "react";
+import {
+  Button,
+  ListBox,
+  Select,
+  Surface,
+  TextArea,
+  TextField,
+  Tooltip,
+} from "@heroui/react";
+import {
+  ArrowBendDownRight,
+  ArrowUp,
+  ListPlus,
+  Stop,
+} from "@phosphor-icons/react";
 import { t, type Lang } from "../i18n";
 import type { Skill } from "../api";
-
 
 type Props = {
   lang: Lang;
@@ -10,6 +23,13 @@ type Props = {
   onChange: (value: string) => void;
   onSend: () => void;
   busy?: boolean;
+  /** Given: a task can be stopped, and sending while busy queues the request. */
+  onStop?: () => void;
+  /** Given: while busy, stop the task and run this text next. */
+  onSteer?: () => void;
+  stopping?: boolean;
+  /** Docked variant: shown left of the buttons (the context ring). */
+  leading?: ReactNode;
   /** Docked variant under a thread: one row, no pickers. */
   compact?: boolean;
   skills?: Skill[];
@@ -26,6 +46,10 @@ export function Composer({
   onChange,
   onSend,
   busy,
+  onStop,
+  onSteer,
+  stopping,
+  leading,
   compact,
   skills = [],
   skillId = "none",
@@ -35,29 +59,80 @@ export function Composer({
   onModel,
 }: Props) {
   const label = compact ? t(lang, "followUp") : t(lang, "placeholder");
-  const canSend = !busy && value.trim().length > 0;
+  const queueing = Boolean(busy && onStop);
+  const canSend = value.trim().length > 0 && (!busy || queueing);
+  const sendLabel = queueing ? t(lang, "queue") : t(lang, "send");
 
   const sendButton = (
-    <Tooltip delay={300}>
-      <Button
-        isIconOnly
-        variant="primary"
-        className="rounded-[10px]"
-        aria-label={t(lang, "send")}
-        isDisabled={!canSend}
-        onPress={onSend}
-      >
-        <ArrowUp size={18} weight="bold" />
-      </Button>
-      <Tooltip.Content>{t(lang, "send")}</Tooltip.Content>
-    </Tooltip>
+    <div className="flex shrink-0 items-center gap-1">
+      {leading}
+      {busy && onStop ? (
+        <Tooltip delay={300}>
+          <Button
+            isIconOnly
+            variant="secondary"
+            className="rounded-[10px]"
+            aria-label={t(lang, "stop")}
+            isDisabled={stopping}
+            onPress={onStop}
+          >
+            <Stop size={16} weight="fill" />
+          </Button>
+          <Tooltip.Content>
+            {stopping ? t(lang, "stopping") : t(lang, "stopHelp")}
+          </Tooltip.Content>
+        </Tooltip>
+      ) : null}
+      {busy && onSteer ? (
+        <Tooltip delay={300}>
+          <Button
+            isIconOnly
+            variant="secondary"
+            className="rounded-[10px]"
+            aria-label={t(lang, "steer")}
+            isDisabled={!canSend || stopping}
+            onPress={onSteer}
+          >
+            <ArrowBendDownRight size={18} weight="bold" />
+          </Button>
+          <Tooltip.Content>{t(lang, "steerHelp")}</Tooltip.Content>
+        </Tooltip>
+      ) : null}
+      <Tooltip delay={300}>
+        <Button
+          isIconOnly
+          variant="primary"
+          className="rounded-[10px]"
+          aria-label={sendLabel}
+          isDisabled={!canSend}
+          onPress={onSend}
+        >
+          {queueing ? (
+            <ListPlus size={18} weight="bold" />
+          ) : (
+            <ArrowUp size={18} weight="bold" />
+          )}
+        </Button>
+        <Tooltip.Content>
+          {queueing ? t(lang, "queueHelp") : sendLabel}
+        </Tooltip.Content>
+      </Tooltip>
+    </div>
   );
 
   return (
     <div>
-      <Surface variant="default" className="field-card w-full rounded-[20px] border-0 p-3">
+      <Surface
+        variant="default"
+        className="field-card w-full rounded-[20px] border-0 p-3"
+      >
         <div className={compact ? "flex items-end gap-2" : undefined}>
-          <TextField value={value} onChange={onChange} aria-label={label} className="w-full">
+          <TextField
+            value={value}
+            onChange={onChange}
+            aria-label={label}
+            className="w-full min-w-0"
+          >
             <TextArea
               variant="secondary"
               className="field-bare resize-none"

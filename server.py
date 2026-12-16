@@ -267,6 +267,45 @@ async def session_details(request: Request):
     return JSONResponse(details)
 
 
+async def session_compact(request: Request):
+    """Summarize the older part of a chat so the model keeps it in less context.
+
+    Holds HEAVY_LOCK like a chat turn and registers as the active run, so Stop works.
+    """
+    global ACTIVE_RUN
+    session_id = request.path_params["session_id"]
+    if not _valid_session_id(session_id):
+        return _bad("bad_id")
+    data = await _json(request)
+    if data is None:
+        return _bad("bad_json")
+    model = str(data.get("model") or mdb.DEFAULT_MODEL)
+    if model not in mdb.MODEL_CHOICES:
+        model = mdb.DEFAULT_MODEL
+    if await run_in_threadpool(mdb.get_session, session_id) is None:
+        return _bad("not_found", 404)
+    if not HEAVY_LOCK.acquire(blocking=False):
+        return _bad("busy", 409)
+    token = mdb.begin_cancel()
+    token.run_id = _run_id(data.get("run_id"))
+    ACTIVE_RUN = token
+    try:
+        result = await run_in_threadpool(mdb.compact_session, session_id, model)
+    except mdb.RunCancelled:
+        return JSONResponse({"compacted": False, "stopped": True})
+    except mdb.OllamaError:
+        LOG.exception("compaction: ollama failed")
+        return _bad("model_unavailable", 503)
+    except Exception:  # noqa: BLE001
+        LOG.exception("compaction failed")
+        return _bad("compact_failed", 500)
+    finally:
+        if ACTIVE_RUN is token:
+            ACTIVE_RUN = None
+        HEAVY_LOCK.release()
+    return JSONResponse(result)
+
+
 EXPORT_FORMATS = {
     "md": ("text/markdown; charset=utf-8", "session_export_markdown"),
     "json": ("application/json; charset=utf-8", "session_export_json"),
@@ -370,7 +409,31 @@ def _fallback_answer(hits: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+# The one chat run in flight (HEAVY_LOCK allows only one). POST /api/chat/stop cancels it.
+ACTIVE_RUN: Optional[Any] = None
+
+
+_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _run_id(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _RUN_ID.fullmatch(value) else None
+
+
 async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
+    global ACTIVE_RUN
+    token = mdb.begin_cancel()
+    token.run_id = _run_id(data.get("run_id"))  # lets a stop name the run it means
+    ACTIVE_RUN = token
+    try:
+        async for chunk in _chat_run(data, token):
+            yield chunk
+    finally:
+        if ACTIVE_RUN is token:
+            ACTIVE_RUN = None
+
+
+async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
     text = str(data.get("text") or "").strip()
     model = str(data.get("model") or mdb.DEFAULT_MODEL)
     skill_id = data.get("skill_id") or None
@@ -400,6 +463,11 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
     history = await run_in_threadpool(mdb.get_messages, session_id)
     user_turns = len([m for m in history if m.get("role") == "user"])
 
+    if token.cancelled:  # stopped while the request was being stored
+        yield _sse("stopped", {})
+        yield _sse("done", {"session_id": session_id})
+        return
+
     mode_used = "chat"
     citations: List[Dict[str, Any]] = []
     trace: List[Dict[str, Any]] = []
@@ -408,7 +476,7 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
     if agent:
         mode_used = f"agent:{agent['agent_id']}"
         yield _sse("status", {"stage": "agent", "detail": agent["agent_id"]})
-        iterator = studio.run_agent(agent, history, model, should_cancel=lambda: False)
+        iterator = studio.run_agent(agent, history, model, should_cancel=lambda: token.cancelled)
         agent_started = time.perf_counter()
         async for event in _async_events(iterator):
             state = event.get("status")
@@ -421,7 +489,8 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
                 yield _sse("status", {"stage": "needs_user_input", "questions": questions})
                 outcome = "agent_input"
             elif state == "error":
-                yield _sse("error", {"code": "agent_failed"})
+                if not token.cancelled:  # a stop can surface as a step error; report it as a stop
+                    yield _sse("error", {"code": "agent_failed"})
                 trace = event.get("trace", [])
                 outcome = "error"
             elif state == "cancelled":
@@ -432,6 +501,10 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
                 citations = event.get("citations", []) or []
                 trace = event.get("trace", []) or []
         generation_s = time.perf_counter() - agent_started
+        if token.cancelled:  # stop wins over whatever the step loop ended with; nothing is stored
+            yield _sse("stopped", {})
+            yield _sse("done", {"session_id": session_id})
+            return
         yield _sse("citations", {"citations": citations})
         yield _sse("answer", {"text": answer})
     else:
@@ -460,6 +533,10 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
             LOG.exception("retrieval failed")
             hits = []
         retrieval_s = time.perf_counter() - retrieval_started
+        if token.cancelled:
+            yield _sse("stopped", {})
+            yield _sse("done", {"session_id": session_id})
+            return
         citations = _citations_from_hits(hits)
         yield _sse("citations", {"citations": citations})
 
@@ -479,8 +556,10 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
         yield _sse("status", {"stage": "generating"})
         generation_started = time.perf_counter()
         try:
+            summary = await run_in_threadpool(mdb.get_summary, session_id)
             prompt = await run_in_threadpool(
-                mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1
+                mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1,
+                summary=summary,
             )
             answer = await run_in_threadpool(
                 mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
@@ -488,12 +567,20 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
             notice = await run_in_threadpool(mdb.grounding_notice, answer, hits)
             ungrounded = bool(notice)
             answer += notice
+        except mdb.RunCancelled:
+            yield _sse("stopped", {})
+            yield _sse("done", {"session_id": session_id})
+            return
         except mdb.OllamaError:
             LOG.exception("ollama failed")
             answer = _fallback_answer(hits)
             outcome = "fallback"
             yield _sse("error", {"code": "model_unavailable"})
         except Exception:  # noqa: BLE001
+            if token.cancelled:
+                yield _sse("stopped", {})
+                yield _sse("done", {"session_id": session_id})
+                return
             LOG.exception("generation failed")
             answer = _fallback_answer(hits)
             outcome = "fallback"
@@ -525,6 +612,19 @@ async def chat_stream(data: Dict[str, Any]) -> AsyncIterator[bytes]:
         ),
     )
     yield _sse("done", {"session_id": session_id})
+
+
+async def api_chat_stop(request: Request):
+    """Stop the chat run in flight. Always 200; `stopped` says whether one was running."""
+    data = await _json(request) or {}
+    token = ACTIVE_RUN
+    if token is None:
+        return JSONResponse({"stopped": False})
+    if "run_id" in data and _run_id(data["run_id"]) != getattr(token, "run_id", None):
+        # Aimed at a run that already ended; do not cancel the one that took its place.
+        return JSONResponse({"stopped": False})
+    token.cancel()
+    return JSONResponse({"stopped": True})
 
 
 async def api_chat(request: Request):
@@ -755,8 +855,10 @@ routes = [
     Route("/api/sessions/{session_id}", session_item, methods=["PATCH", "DELETE"]),
     Route("/api/sessions/{session_id}/messages", session_messages, methods=["GET"]),
     Route("/api/sessions/{session_id}/details", session_details, methods=["GET"]),
+    Route("/api/sessions/{session_id}/compact", session_compact, methods=["POST"]),
     Route("/api/sessions/{session_id}/export", session_export, methods=["GET"]),
     Route("/api/chat", api_chat, methods=["POST"]),
+    Route("/api/chat/stop", api_chat_stop, methods=["POST"]),
     Route("/api/skills", skills_collection, methods=["GET", "POST"]),
     Route("/api/skills/{item_id}", skills_item, methods=["GET", "PUT", "DELETE"]),
     Route("/api/skills/{item_id}/duplicate", skills_duplicate, methods=["POST"]),

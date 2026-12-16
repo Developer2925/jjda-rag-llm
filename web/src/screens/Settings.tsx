@@ -130,10 +130,12 @@ export function Settings({
                   </ToggleButtonGroup>
                 </Row>
                 <Row label={t(lang, "setPanelLabel")} help={t(lang, "setPanelHelp")}>
-                  <Switch isSelected={panelOpen} onChange={onPanel} aria-label={t(lang, "setPanelLabel")}>
-                    <Switch.Control>
-                      <Switch.Thumb />
-                    </Switch.Control>
+                  <Switch isSelected={panelOpen} onChange={onPanel}>
+                    <Switch.Content aria-label={t(lang, "setPanelLabel")}>
+                      <Switch.Control>
+                        <Switch.Thumb />
+                      </Switch.Control>
+                    </Switch.Content>
                   </Switch>
                 </Row>
                 <Row label={t(lang, "setTz")} help={t(lang, "setTzHelp")}>

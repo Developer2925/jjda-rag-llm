@@ -48,6 +48,10 @@ def sse_events(body: str):
 # Fakes: same call shapes as the real engines.
 # ---------------------------------------------------------------------------
 class FakeMDB:
+    import memory_db as _real
+
+    RunCancelled = _real.RunCancelled
+
     def __init__(self):
         self.appended = []
         self.created = 0
@@ -83,7 +87,15 @@ class FakeMDB:
     def scrub_pii(self, text):
         return text.replace("090-1234-5678", "[phone]")
 
-    def build_prompt_messages(self, history, hits, skill=None, follow_up=False):
+    def get_summary(self, session_id):
+        return getattr(self, "summary", None)
+
+    def compact_session(self, session_id, model):
+        self.compacted = getattr(self, "compacted", []) + [(session_id, model)]
+        return getattr(self, "compact_result", {"compacted": True, "covered": 2, "summary_chars": 10})
+
+    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None):
+        self.prompt_summary = summary
         return [{"role": "user", "content": "prompt"}]
 
     def call_ollama(self, model, messages, temperature=0.0, timeout=300):
@@ -113,6 +125,12 @@ class FakeMDB:
 
     def clamp_num_ctx(self, value):
         return 8192
+
+    def begin_cancel(self):
+        import memory_db
+
+        self.token = memory_db.CancelToken()
+        return self.token
 
     def begin_usage(self):
         self.usage = {"prompt": 700, "completion": 30, "load_ns": 0, "prompt_ns": 0, "eval_ns": 0, "calls": 1}
@@ -718,6 +736,149 @@ def _():
     order.clear()
     client.post("/api/chat", json={"text": "d", "model": "qwen3:8b", "replace_last": True}, headers=ORIGIN)  # no session yet
     assert "drop" not in order, order
+
+
+@check("y4. POST /api/chat/stop cancels the run in flight: no answer stored, `stopped` then `done`, lock and registry released")
+def _():
+    server, client = fresh_client()
+    server.mdb.OllamaError = type("OllamaError", (Exception,), {})
+    seen = {}
+
+    def ollama(model, messages, temperature=0.0, timeout=300):
+        seen["active"] = server.ACTIVE_RUN is not None
+        r = TestClient(server.app, base_url="http://127.0.0.1:8600").post("/api/chat/stop", headers=ORIGIN)
+        seen["stop"] = r.json()
+        raise server.mdb.RunCancelled()
+
+    server.mdb.call_ollama = ollama
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b"}, headers=ORIGIN)
+    names = [n for n, _ in sse_events(r.text)]
+    assert seen == {"active": True, "stop": {"stopped": True}}, seen
+    assert names[-2:] == ["stopped", "done"] and "answer" not in names and "error" not in names, names
+    assert [a[1] for a in server.mdb.appended] == ["user"], server.mdb.appended  # request kept, no answer
+    assert server.ACTIVE_RUN is None
+    assert server.HEAVY_LOCK.acquire(blocking=False), "lock still held after a stop"
+    server.HEAVY_LOCK.release()
+
+
+@check("y5. /api/chat/stop: needs Origin and X-JJDA; with nothing running it reports stopped=false")
+def _():
+    server, client = fresh_client()
+    assert client.post("/api/chat/stop").status_code == 403
+    assert client.post("/api/chat/stop", headers={"Origin": "http://evil.example", "X-JJDA": "1"}).status_code == 403
+    r = client.post("/api/chat/stop", headers=ORIGIN)
+    assert r.status_code == 200 and r.json() == {"stopped": False}, r.text
+
+
+@check("y6. a stop that lands during retrieval or an agent step ends the run without a model call, answer or error event")
+def _():
+    server, client = fresh_client()
+    calls = []
+    server.mdb.call_ollama = lambda *a, **k: calls.append(1) or "x"
+    real_search = server.rag.hybrid_search
+
+    def search(*a, **k):
+        server.ACTIVE_RUN.cancel()  # what the stop route does
+        return real_search(*a, **k)
+
+    server.rag.hybrid_search = search
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b"}, headers=ORIGIN)
+    names = [n for n, _ in sse_events(r.text)]
+    assert names[-2:] == ["stopped", "done"] and not calls and "answer" not in names, (names, calls)
+    assert [a[1] for a in server.mdb.appended] == ["user"]
+
+    server, client = fresh_client()
+
+    def agent(agent, history, model, should_cancel=None):
+        yield {"status": "progress", "message": "step 1"}
+        server.ACTIVE_RUN.cancel()
+        assert should_cancel() is True  # the engine sees the stop between steps
+        yield {"status": "error", "message": "boom", "trace": []}  # a stop can surface as a step error
+
+    server.studio.run_agent = agent
+    r = client.post(
+        "/api/chat",
+        json={"text": "転倒", "model": "qwen3:8b", "agent_id": "clinical_investigator"},
+        headers=ORIGIN,
+    )
+    names = [n for n, _ in sse_events(r.text)]
+    assert names[-2:] == ["stopped", "done"] and "error" not in names and "answer" not in names, names
+    assert [a[1] for a in server.mdb.appended] == ["user"]
+
+
+@check("y7. a stop aimed at run A never cancels run B: stop carries the run id")
+def _():
+    server, client = fresh_client()
+    server.mdb.OllamaError = type("OllamaError", (Exception,), {})
+    seen = {}
+
+    def ollama(model, messages, temperature=0.0, timeout=300):
+        other = TestClient(server.app, base_url="http://127.0.0.1:8600")
+        seen["stale"] = other.post("/api/chat/stop", json={"run_id": "run-OLD"}, headers=ORIGIN).json()
+        seen["junk"] = other.post("/api/chat/stop", json={"run_id": "x" * 200}, headers=ORIGIN).json()
+        seen["cancelled_after_stale"] = server.ACTIVE_RUN.cancelled
+        seen["match"] = other.post("/api/chat/stop", json={"run_id": "run-NEW"}, headers=ORIGIN).json()
+        raise server.mdb.RunCancelled()
+
+    server.mdb.call_ollama = ollama
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b", "run_id": "run-NEW"}, headers=ORIGIN)
+    names = [n for n, _ in sse_events(r.text)]
+    assert seen["stale"] == {"stopped": False} and seen["junk"] == {"stopped": False}, seen
+    assert seen["cancelled_after_stale"] is False and seen["match"] == {"stopped": True}, seen
+    assert names[-2:] == ["stopped", "done"], names
+    # a junk run_id on /api/chat is ignored, not an error
+    server.mdb.call_ollama = lambda *a, **k: "回答"
+    assert client.post("/api/chat", json={"text": "a", "model": "qwen3:8b", "run_id": 5}, headers=ORIGIN).status_code == 200
+
+
+@check("y8. POST /api/sessions/<id>/compact: validation, model allowlist, busy, error mapping, stop, lock release")
+def _():
+    server, client = fresh_client()
+    import uuid
+
+    server.mdb.OllamaError = type("OllamaError", (Exception,), {})
+    sid = str(uuid.uuid4())
+    url = lambda i: f"/api/sessions/{i}/compact"
+    assert client.post(url(sid), json={}).status_code == 403  # Origin and X-JJDA required
+    assert client.post(url("not-a-uuid"), json={}, headers=ORIGIN).status_code == 400
+    server.mdb.get_session = lambda i: None
+    assert client.post(url(sid), json={}, headers=ORIGIN).status_code == 404
+    server.mdb.get_session = lambda i: {"id": i}
+    r = client.post(url(sid), json={"model": "evil:1b"}, headers=ORIGIN)  # unknown model falls back to the default
+    assert r.status_code == 200 and r.json()["compacted"] is True, r.text
+    assert server.mdb.compacted[-1] == (sid, server.mdb.DEFAULT_MODEL), server.mdb.compacted
+    assert server.HEAVY_LOCK.acquire(blocking=False), "lock leaked"
+    server.HEAVY_LOCK.release()
+
+    server.HEAVY_LOCK.acquire()
+    assert client.post(url(sid), json={}, headers=ORIGIN).status_code == 409  # one heavy job at a time
+    server.HEAVY_LOCK.release()
+
+    def down(i, m):
+        raise server.mdb.OllamaError("down")
+
+    server.mdb.compact_session = down
+    assert client.post(url(sid), json={}, headers=ORIGIN).status_code == 503
+
+    def stopped_run(i, m):
+        TestClient(server.app, base_url="http://127.0.0.1:8600").post("/api/chat/stop", json={"run_id": "c1"}, headers=ORIGIN)
+        raise server.mdb.RunCancelled()
+
+    server.mdb.compact_session = stopped_run
+    r = client.post(url(sid), json={"run_id": "c1"}, headers=ORIGIN)
+    assert r.json() == {"compacted": False, "stopped": True}, r.text
+    assert server.ACTIVE_RUN is None and server.HEAVY_LOCK.acquire(blocking=False)
+    server.HEAVY_LOCK.release()
+
+
+@check("y9. a compacted session hands its summary to the prompt builder")
+def _():
+    server, client = fresh_client()
+    import uuid
+
+    server.mdb.summary = {"text": "要約", "upto_id": 3}
+    client.post("/api/chat", json={"text": "a", "model": "qwen3:8b", "session_id": str(uuid.uuid4())}, headers=ORIGIN)
+    assert server.mdb.prompt_summary == {"text": "要約", "upto_id": 3}, server.mdb.prompt_summary
 
 
 @check("z. /api/status reports the context limit; startup creates the DB schema")

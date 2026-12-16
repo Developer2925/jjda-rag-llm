@@ -98,7 +98,11 @@ export type SessionDetails = {
   agent_id: string | null;
   context_limit: number;
   context_used: number | null;
+  /** True right after a compaction: the number is an estimate until the next answer. */
+  context_estimated: boolean;
   tokens: { input: number | null; output: number | null; total: number | null };
+  /** Summary that replaces older messages in the prompt; null until the chat is compacted. */
+  compaction: { text: string; at: string | null; covered: number } | null;
   network: string;
   sources: (Citation & { count: number })[];
   turns: Turn[];
@@ -229,10 +233,27 @@ export type ChatPayload = {
   session_id?: string | null;
   /** Replace the latest request and its answer (edit or resend). */
   replace_last?: boolean;
+  /** Names this run so a Stop cannot hit the run that follows it. */
+  run_id?: string;
 };
 
 export const chat = (payload: ChatPayload, onEvent: (e: SseEvent) => void) =>
   stream("/api/chat", { headers: JSON_HEADERS, body: JSON.stringify(payload) }, onEvent);
+
+export type CompactResult = {
+  compacted: boolean;
+  stopped?: boolean;
+  reason?: "too_short";
+  covered?: number;
+  summary_chars?: number;
+};
+/** Summarize the older part of a chat. Slow: one model call. */
+export const compactSession = (id: string, model: string, runId: string) =>
+  request<CompactResult>("POST", `/api/sessions/${id}/compact`, { model, run_id: runId });
+
+/** Stop the chat run in flight. `stopped` is false when nothing was running. */
+export const stopChat = (runId?: string) =>
+  request<{ stopped: boolean }>("POST", "/api/chat/stop", runId ? { run_id: runId } : {});
 
 export function upload(file: File, onEvent: (e: SseEvent) => void) {
   const form = new FormData();

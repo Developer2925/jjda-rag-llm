@@ -319,6 +319,205 @@ def _():
     assert mdb.drop_last_turn(lone) == 1
 
 
+def _loopback_ollama(delay_s):
+    """A real HTTP server on 127.0.0.1 that answers after delay_s. Returns (url, state, stop)."""
+    import http.server
+    import threading
+
+    state = {"requests": 0, "disconnected": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            state["requests"] += 1
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            import time
+            end = time.time() + delay_s
+            while time.time() < end:
+                time.sleep(0.02)
+            body = json.dumps({"message": {"content": "回答です。"}, "prompt_eval_count": 7, "eval_count": 3}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                state["disconnected"] = True
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{srv.server_port}/api/chat", state, srv.shutdown
+
+
+@check("n. CancelToken.cancel() ends a blocked Ollama call at once with RunCancelled (real socket)")
+def _():
+    import threading
+    import time
+
+    url, state, stop = _loopback_ollama(5.0)
+    real = mdb.OLLAMA_URL
+    mdb.OLLAMA_URL = url
+    try:
+        token = mdb.begin_cancel()
+        box = {}
+
+        def work():
+            try:
+                mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}], timeout=30)
+                box["r"] = "returned"
+            except mdb.RunCancelled:
+                box["r"] = "cancelled"
+            except Exception as exc:  # noqa: BLE001
+                box["r"] = repr(exc)
+
+        import contextvars
+        t = threading.Thread(target=contextvars.copy_context().run, args=(work,))  # like run_in_threadpool
+        started = time.time()
+        t.start()
+        while state["requests"] == 0 and time.time() - started < 3:
+            time.sleep(0.02)
+        assert state["requests"] == 1, "request never reached the server"
+        token.cancel()
+        t.join(3)
+        assert not t.is_alive(), "worker still blocked after cancel"
+        assert box["r"] == "cancelled", box
+        assert time.time() - started < 3, "cancel was not immediate"
+    finally:
+        mdb.OLLAMA_URL = real
+        stop()
+
+
+@check("o. cancel scope: pre-cancelled call never touches the network; a live scope still returns text and usage")
+def _():
+    url, state, stop = _loopback_ollama(0.0)
+    real = mdb.OLLAMA_URL
+    mdb.OLLAMA_URL = url
+    try:
+        usage = mdb.begin_usage()
+        token = mdb.begin_cancel()
+        assert mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}]) == "回答です。"
+        assert usage["prompt"] == 7 and usage["completion"] == 3 and state["requests"] == 1
+        token.cancel()
+        try:
+            mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}])
+            raise AssertionError("expected RunCancelled")
+        except mdb.RunCancelled:
+            pass
+        assert state["requests"] == 1, "cancelled call hit the network"
+        mdb.begin_cancel()  # a new scope is not cancelled
+        assert mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}]) == "回答です。"
+        mdb._CANCEL.set(None)  # no scope: plain urlopen path
+        assert mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}]) == "回答です。"
+    finally:
+        mdb.OLLAMA_URL = real
+        stop()
+
+
+@check("p. a closed port inside a cancel scope is OllamaError, not RunCancelled")
+def _():
+    real = mdb.OLLAMA_URL
+    mdb.OLLAMA_URL = "http://127.0.0.1:9/api/chat"
+    try:
+        mdb.begin_cancel()
+        mdb.call_ollama("qwen3:8b", [{"role": "user", "content": "x"}], timeout=3)
+        raise AssertionError("expected OllamaError")
+    except mdb.OllamaError:
+        pass
+    finally:
+        mdb.OLLAMA_URL = real
+        mdb._CANCEL.set(None)
+
+
+@check("q. compact_session summarizes all but the newest request, keeps every message, and the prompt uses the summary")
+def _():
+    sid = seed()  # user, assistant, user, assistant
+    real = mdb.call_ollama
+    seen = {}
+    mdb.call_ollama = lambda model, messages, **kw: (seen.update(messages=messages, kw=kw), "・転倒。頭部打撲の疑い。")[1]
+    try:
+        out = mdb.compact_session(sid, "qwen3:8b")
+    finally:
+        mdb.call_ollama = real
+    assert out == {"compacted": True, "covered": 2, "summary_chars": len("・転倒。頭部打撲の疑い。")}, out
+    rows = mdb.get_messages(sid)
+    assert len(rows) == 4, "messages must not be deleted"
+    info = mdb.get_summary(sid)
+    assert info["upto_id"] == rows[1]["id"] and info["text"].startswith("・転倒"), info
+    sent = "\n".join(m["content"] for m in seen["messages"])
+    assert "転倒しました" in sent and "1. 分類" in sent and "もう少し詳しく" not in sent, "newest request must stay out of the summary"
+    prompt = mdb.build_prompt_messages(rows, [], follow_up=True, summary=info)
+    system = prompt[0]["content"]
+    assert "【これまでの経過（要約）】\n・転倒。頭部打撲の疑い。" in system
+    flat = [m["content"] for m in prompt[1:]]
+    assert any("転倒しました" in c and c.startswith("【初回") for c in flat), "first case stays as anchor"
+    assert not any(c.startswith("1. 分類") for c in flat), "summarized messages leave the window"
+    assert flat[-2:] == ["もう少し詳しく", "詳細です"], flat
+    # without a summary the prompt is unchanged
+    plain = mdb.build_prompt_messages(rows, [], follow_up=True)
+    assert "これまでの経過" not in plain[0]["content"]
+    before = mdb.session_details(seed())  # same shape of chat, not compacted: measured from the last answer
+    assert before["context_used"] == 1700 and before["context_estimated"] is False, before
+    det = mdb.session_details(sid)
+    assert det["context_estimated"] is True and 0 < det["context_used"] < 1700, det["context_used"]
+    assert det["compaction"]["covered"] == 2 and det["compaction"]["text"].startswith("・転倒"), det["compaction"]
+    assert mdb.session_details(seed())["compaction"] is None
+
+
+@check("r. compaction is rolling, refuses when there is nothing new, survives edit/resend, and a stop stores nothing")
+def _():
+    sid = seed()
+    real = mdb.call_ollama
+    mdb.call_ollama = lambda model, messages, **kw: "要約1"
+    try:
+        assert mdb.compact_session(sid, "m")["compacted"] is True
+        assert mdb.compact_session(sid, "m") == {"compacted": False, "reason": "too_short"}  # nothing new
+        mdb.append_message(sid, "user", "三つ目の依頼")
+        mdb.append_message(sid, "assistant", "三つ目の回答")
+        mdb.append_message(sid, "user", "四つ目の依頼")  # newest stays verbatim; 3rd pair is new
+        seen = {}
+        mdb.call_ollama = lambda model, messages, **kw: (seen.update(u=messages[-1]["content"]), "要約2")[1]
+        out = mdb.compact_session(sid, "m")
+        assert out["compacted"] is True and out["covered"] == 6, out
+        assert "【これまでの要約】\n要約1" in seen["u"] and "三つ目の依頼" in seen["u"] and "四つ目の依頼" not in seen["u"], seen
+        assert mdb.get_summary(sid)["text"] == "要約2"
+        # edit or resend of the newest request keeps the summary valid
+        assert mdb.drop_last_turn(sid) == 1
+        assert mdb.get_summary(sid)["text"] == "要約2"
+
+        before = mdb.get_summary(sid)
+        mdb.append_message(sid, "assistant", "五つ目")
+        mdb.append_message(sid, "user", "六つ目")
+        mdb.append_message(sid, "assistant", "六つ目の回答")
+        mdb.append_message(sid, "user", "七つ目")
+
+        def stopped(*a, **k):
+            raise mdb.RunCancelled()
+
+        mdb.call_ollama = stopped
+        try:
+            mdb.compact_session(sid, "m")
+            raise AssertionError("expected RunCancelled")
+        except mdb.RunCancelled:
+            pass
+        assert mdb.get_summary(sid) == before, "a stopped compaction must store nothing"
+
+        def down(*a, **k):
+            raise mdb.OllamaError("down")
+
+        mdb.call_ollama = down
+        try:
+            mdb.compact_session(sid, "m")
+            raise AssertionError("expected OllamaError")
+        except mdb.OllamaError:
+            pass
+        assert mdb.get_summary(sid) == before
+    finally:
+        mdb.call_ollama = real
+    assert mdb.compact_session("00000000-0000-4000-8000-000000000000", "m") == {"compacted": False, "reason": "too_short"}
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

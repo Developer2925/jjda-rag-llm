@@ -9,6 +9,7 @@ All paths are anchored on BASE_DIR; the current working directory is never used.
 from __future__ import annotations
 
 import gc
+import http.client
 import json
 import math
 import os
@@ -18,8 +19,10 @@ import contextvars
 import socket
 import sqlite3
 import subprocess
+import threading
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -228,14 +231,25 @@ def build_prompt_messages(
     passages: Optional[Iterable[Dict[str, Any]]] = None,
     skill: Optional[Dict[str, Any]] = None,
     follow_up: bool = False,
+    summary: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
-    """System + skill + anchor turn + last 4 messages + grounded passages."""
+    """System + skill + summary + anchor turn + last 4 messages + grounded passages.
+
+    `summary` ({"text", "upto_id"}) is a compaction: messages up to upto_id are
+    replaced by the summary, and the first case description stays as the anchor.
+    """
     messages = list(session_messages or [])
     first_user = ""
     for message in messages:
         if message.get("role") == "user":
             first_user = str(message.get("content", ""))
             break
+    summary_text = str((summary or {}).get("text") or "").strip()
+    upto = (summary or {}).get("upto_id")
+    if summary_text and isinstance(upto, int):
+        messages = [
+            m for m in messages if not (isinstance(m.get("id"), int) and m["id"] <= upto)
+        ]
 
     system_text = SYSTEM_PROMPT
     if skill:
@@ -245,10 +259,12 @@ def build_prompt_messages(
             system_text += "\n\n【スキル指示】\n" + instructions
         if template:
             system_text += "\n\n【出力テンプレート】\n" + template
+    if summary_text:
+        system_text += "\n\n【これまでの経過（要約）】\n" + summary_text
     system_text += "\n\n" + (OUTPUT_RULES_FOLLOWUP if follow_up else OUTPUT_RULES_FIRST)
 
     anchor_text = ""
-    if len(messages) > SLIDING_WINDOW and first_user:
+    if (len(messages) > SLIDING_WINDOW or summary_text) and first_user:
         anchor_text = first_user
 
     window = [
@@ -395,6 +411,87 @@ class OllamaError(RuntimeError):
     """Raised with a Japanese, staff-safe message."""
 
 
+class RunCancelled(Exception):
+    """The user stopped the run. Not an Ollama failure: callers must not fall back."""
+
+
+class CancelToken:
+    """Stop switch for one chat run. cancel() also closes the live Ollama socket, so
+    the blocked worker thread wakes at once and Ollama stops generating."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self.run_id: Optional[str] = None  # set by the server so a stop can name its run
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._event.set()
+            sock = self._sock
+        self._shutdown(sock)
+
+    def attach(self, sock: Optional[socket.socket]) -> None:
+        with self._lock:
+            self._sock = sock
+            late = self._event.is_set()
+        if late:
+            self._shutdown(sock)
+
+    def detach(self) -> None:
+        with self._lock:
+            self._sock = None
+
+    @staticmethod
+    def _shutdown(sock: Optional[socket.socket]) -> None:
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+_CANCEL: "contextvars.ContextVar[Optional[CancelToken]]" = contextvars.ContextVar(
+    "jjda_cancel", default=None
+)
+
+
+def begin_cancel() -> CancelToken:
+    """Open the stop scope of one chat run; call_ollama in worker threads honours it."""
+    token = CancelToken()
+    _CANCEL.set(token)
+    return token
+
+
+def _post_ollama(payload: Dict[str, Any], timeout: int, token: Optional[CancelToken]) -> bytes:
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if token is None:
+        request = urllib.request.Request(OLLAMA_URL, data=data, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    # Own connection, so cancel() can close the socket while getresponse() is blocked.
+    parts = urllib.parse.urlsplit(OLLAMA_URL)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    try:
+        conn.connect()
+        token.attach(conn.sock)
+        conn.request("POST", parts.path or "/", body=data, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        if response.status >= 400:
+            raise urllib.error.HTTPError(OLLAMA_URL, response.status, response.reason, response.msg, None)
+        return raw
+    finally:
+        token.detach()
+        conn.close()
+
+
 def call_ollama(
     model: str,
     messages: Iterable[Dict[str, Any]],
@@ -404,24 +501,27 @@ def call_ollama(
 ) -> str:
     """One blocking /api/chat call. Returns plain text without think blocks."""
     payload = build_chat_payload(model, messages, temperature, num_predict)
-    request = urllib.request.Request(
-        OLLAMA_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
+    token = _CANCEL.get()
+    if token is not None and token.cancelled:
+        raise RunCancelled()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
+        body = json.loads(_post_ollama(payload, timeout, token).decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if token is not None and token.cancelled:
+            raise RunCancelled() from exc
         raise OllamaError(
             f"OllamaがHTTPエラー（{exc.code}）を返しました。"
             f"モデル「{model}」が利用可能か確認してください。"
         ) from exc
-    except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+    except (OSError, http.client.HTTPException, TimeoutError) as exc:
+        if token is not None and token.cancelled:
+            raise RunCancelled() from exc
         raise OllamaError(
             "Ollamaに接続できませんでした。Ollamaアプリが起動しているか確認してください。"
         ) from exc
     except json.JSONDecodeError as exc:
+        if token is not None and token.cancelled:
+            raise RunCancelled() from exc
         raise OllamaError("Ollamaの応答を解釈できませんでした。再度お試しください。") from exc
 
     if isinstance(body, dict) and body.get("error"):
@@ -490,6 +590,11 @@ def init_db() -> None:
         for column, kind in (("prompt_tokens", "INTEGER"), ("completion_tokens", "INTEGER"), ("metrics_json", "TEXT")):
             if column not in have:
                 conn.execute(f"ALTER TABLE messages ADD COLUMN {column} {kind}")
+        # Context compaction: a rolling summary of the messages up to summary_upto (a message id).
+        have = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+        for column, kind in (("summary", "TEXT"), ("summary_upto", "INTEGER"), ("summary_at", "TEXT")):
+            if column not in have:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
 
 
 def create_session(title: str, affected_party: str = "patient") -> str:
@@ -604,6 +709,79 @@ def drop_last_turn(session_id: str) -> int:
         return int(cursor.rowcount or 0)
 
 
+COMPACT_MAX_CHARS = 4000  # stored summary cap
+COMPACT_MIN_MESSAGES = 2  # nothing worth summarizing below this
+COMPACT_PROMPT = (
+    "あなたは歯科医院のインシデント対応の記録係です。次の会話の経過を、後続の回答に必要な事実だけ残して要約してください。\n"
+    "- 発生状況、時刻、症状、実施した処置など、会話で述べられた事実\n"
+    "- これまでに示された助言の要点と、引用された資料（巻・ページ）\n"
+    "- まだ確認できていない事項\n"
+    "推測や新しい助言を加えないこと。箇条書きで、800字以内。"
+)
+
+
+def get_summary(session_id: str) -> Optional[Dict[str, Any]]:
+    """The session's compaction, or None."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT summary, summary_upto, summary_at FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+    if not row or not row["summary"] or row["summary_upto"] is None:
+        return None
+    return {"text": row["summary"], "upto_id": int(row["summary_upto"]), "at": row["summary_at"]}
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def compact_session(session_id: str, model: str) -> Dict[str, Any]:
+    """Summarize everything before the newest request (which stays verbatim with its answer).
+
+    Rolling: an earlier summary is folded into the new one. Messages are never deleted,
+    so the chat and its export stay complete; only the prompt changes. Raises
+    RunCancelled (nothing stored) when stopped, OllamaError when the model is unavailable.
+    """
+    rows = get_messages(session_id)
+    last_user = max((m["id"] for m in rows if m["role"] == "user"), default=None)
+    if last_user is None:
+        return {"compacted": False, "reason": "too_short"}
+    previous = get_summary(session_id)
+    floor = previous["upto_id"] if previous else 0
+    fresh = [m for m in rows if floor < m["id"] < last_user]
+    if len(fresh) < COMPACT_MIN_MESSAGES:
+        return {"compacted": False, "reason": "too_short"}
+
+    budget = max(500, clamp_num_ctx(NUM_CTX) - ANSWER_RESERVE - estimate_tokens(COMPACT_PROMPT) - 800)
+    lines = []
+    if previous:
+        lines.append("【これまでの要約】\n" + _clip(previous["text"], COMPACT_MAX_CHARS))
+    for m in fresh:
+        who = "職員" if m["role"] == "user" else "アシスタント"
+        lines.append(f"【{who}】\n" + _clip(str(m["content"]), 1500))
+    while len(lines) > 1 and sum(estimate_tokens(x) for x in lines) > budget:
+        lines.pop(1 if previous else 0)  # oldest messages go first; the earlier summary stays
+    text = call_ollama(
+        model,
+        [{"role": "system", "content": COMPACT_PROMPT}, {"role": "user", "content": "\n\n".join(lines)}],
+        temperature=0.0,
+        num_predict=700,
+        timeout=300,
+    )
+    token = _CANCEL.get()
+    if token is not None and token.cancelled:
+        raise RunCancelled()
+    summary = _clip(text.strip(), COMPACT_MAX_CHARS)
+    upto = fresh[-1]["id"]
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE sessions SET summary = ?, summary_upto = ?, summary_at = ? WHERE id = ?",
+            (summary, upto, _now(), session_id),
+        )
+    covered = len([m for m in rows if m["id"] <= upto])
+    return {"compacted": True, "covered": covered, "summary_chars": len(summary)}
+
+
 def _load_metrics(raw: Optional[str]) -> Optional[Dict[str, Any]]:
     """Metrics are our own JSON object; anything else reads as "not measured"."""
     try:
@@ -715,6 +893,32 @@ def _performance(assistants: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"turns": turns, "summary": summary}
 
 
+def _context_now(
+    session_id: str, rows: List[Dict[str, Any]], last_counted: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Tokens the chat carries now. Measured from the last answer, except right after a
+    compaction, when the next prompt is smaller than that answer was: then it is estimated."""
+    info = get_summary(session_id)
+    if info and (last_counted is None or str(info.get("at") or "") >= str(last_counted["created_at"])):
+        prompt = build_prompt_messages(rows, [], follow_up=True, summary=info)
+        return {"context_used": sum(estimate_tokens(m["content"]) for m in prompt), "context_estimated": True}
+    if last_counted:
+        used = int(last_counted["prompt_tokens"]) + int(last_counted.get("completion_tokens") or 0)
+        return {"context_used": used, "context_estimated": False}
+    return {"context_used": None, "context_estimated": False}
+
+
+def _compaction_info(session_id: str, rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    info = get_summary(session_id)
+    if not info:
+        return None
+    return {
+        "text": info["text"],
+        "at": _jst(info["at"]) if info.get("at") else None,
+        "covered": len([m for m in rows if m["id"] <= info["upto_id"]]),
+    }
+
+
 def session_details(session_id: str) -> Optional[Dict[str, Any]]:
     """Everything the right-hand panel shows. No message text, so it stays small."""
     session = get_session(session_id)
@@ -757,12 +961,9 @@ def session_details(session_id: str) -> Optional[Dict[str, Any]]:
         "skill_id": skill_id,
         "agent_id": agent_id,
         "context_limit": clamp_num_ctx(NUM_CTX),
-        "context_used": (
-            int(last_counted["prompt_tokens"]) + int(last_counted.get("completion_tokens") or 0)
-            if last_counted
-            else None
-        ),
+        **_context_now(session_id, rows, last_counted),
         "tokens": tokens,
+        "compaction": _compaction_info(session_id, rows),
         "network": "local",
         "sources": sources,
         **_performance(assistants),

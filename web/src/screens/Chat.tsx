@@ -3,6 +3,8 @@ import { Alert, Button, Chip, Skeleton, Spinner } from "@heroui/react";
 import { FilePdf, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import ReactMarkdown from "react-markdown";
 import { Composer } from "../components/Composer";
+import { QueueList } from "../components/QueueList";
+import { ContextRing } from "../components/ContextRing";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
 import type { Citation } from "../api";
@@ -17,6 +19,14 @@ type Props = {
   title: string;
   skillName: string | null;
   onSend: (text: string, replaceLast?: boolean) => void;
+  onSteer: (text: string) => void;
+  onStop: () => void;
+  onSteerQueued: (id: string) => void;
+  onUnqueue: (id: string) => void;
+  onResume: () => void;
+  autoK: number;
+  onAutoK: (k: number) => void;
+  onCompact: () => void;
   onOpenLibrary: () => void;
   panelOpen: boolean;
   onPanel: (open: boolean) => void;
@@ -36,7 +46,9 @@ function useElapsed(startedAt: number | null) {
   return startedAt === null ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
 }
 
-export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, panelOpen, onPanel }: Props) {
+export function Chat({
+  lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, onCompact, onOpenLibrary, panelOpen, onPanel,
+}: Props) {
   const [text, setText] = useState("");
   const [active, setActive] = useState<Citation | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -45,12 +57,19 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, pane
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
-  }, [chat.messages.length, chat.busy, chat.error]);
+  }, [chat.messages.length, chat.busy, chat.error, chat.queue.length]);
 
   const send = () => {
     const trimmed = text.trim();
-    if (!trimmed || chat.busy) return;
-    onSend(trimmed);
+    if (!trimmed) return;
+    onSend(trimmed); // while a task runs the caller queues it
+    setText("");
+  };
+
+  const steer = () => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    onSteer(trimmed);
     setText("");
   };
 
@@ -133,18 +152,28 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, pane
                 <Sparkle size={16} className="text-[var(--accent)]" />
                 {t(lang, "assistant")}
               </div>
-              <div className="flex flex-col gap-3">
-                <Skeleton className="h-3 w-full rounded-lg" />
-                <Skeleton className="h-3 w-[92%] rounded-lg" />
-                <Skeleton className="h-3 w-[60%] rounded-lg" />
-                <Skeleton className="h-3 w-[85%] rounded-lg" />
-              </div>
+              {chat.stage === "compacting" ? null : (
+                <div className="flex flex-col gap-3">
+                  <Skeleton className="h-3 w-full rounded-lg" />
+                  <Skeleton className="h-3 w-[92%] rounded-lg" />
+                  <Skeleton className="h-3 w-[60%] rounded-lg" />
+                  <Skeleton className="h-3 w-[85%] rounded-lg" />
+                </div>
+              )}
               <p className="text-[12px] text-[var(--muted)]">
-                {chat.stage === "retrieving"
+                {chat.stopping
+                  ? t(lang, "stopping")
+                  : chat.stage === "compacting"
+                  ? fmt(t(lang, "compacting"), { model: chat.model, s: elapsed })
+                  : chat.stage === "retrieving"
                   ? `${t(lang, "retrieving")} ${elapsed}s`
                   : fmt(t(lang, "generating"), { model: chat.model, s: elapsed })}
               </p>
             </section>
+          ) : null}
+
+          {chat.stopped && !chat.busy ? (
+            <p className="text-[13px] text-[var(--muted)]">{t(lang, "stoppedNote")}</p>
           ) : null}
 
           {chat.error === "offline" ? (
@@ -184,7 +213,39 @@ export function Chat({ lang, chat, title, skillName, onSend, onOpenLibrary, pane
 
       <div className="px-6 pb-4 pt-2">
         <div className="mx-auto w-full max-w-[720px]">
-          <Composer lang={lang} value={text} onChange={setText} onSend={send} busy={chat.busy} compact />
+          <QueueList
+            lang={lang}
+            items={chat.queue}
+            paused={chat.paused}
+            busy={chat.busy}
+            onSteer={onSteerQueued}
+            onRemove={onUnqueue}
+            onResume={onResume}
+          />
+          <Composer
+            lang={lang}
+            value={text}
+            onChange={setText}
+            onSend={send}
+            onSteer={steer}
+            onStop={onStop}
+            stopping={chat.stopping}
+            busy={chat.busy}
+            leading={
+              chat.sessionId ? (
+                <ContextRing
+                  lang={lang}
+                  context={chat.context}
+                  busy={chat.busy}
+                  compacting={chat.stage === "compacting"}
+                  autoK={autoK}
+                  onAutoK={onAutoK}
+                  onCompact={onCompact}
+                />
+              ) : null
+            }
+            compact
+          />
           <p className="mt-2 text-center text-[12px] text-[var(--muted)]">{t(lang, "disclaimer")}</p>
         </div>
       </div>

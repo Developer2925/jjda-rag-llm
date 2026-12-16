@@ -76,6 +76,7 @@ function Tile({ label, value, hint, ok = false }: { label: string; value: string
 }
 
 function ContextTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
+  const [open, setOpen] = useState(false);
   const used = d.context_used;
   const pct = used === null ? null : Math.min(100, Math.round((used / d.context_limit) * 100));
   const mode = d.agent_id ? `agent: ${d.agent_id}` : d.skill_id ? `skill: ${d.skill_id}` : t(lang, "modeChat");
@@ -98,7 +99,22 @@ function ContextTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
         {used === null
           ? t(lang, "notRecorded")
           : fmt(t(lang, "ctxOf"), { used: num(used), limit: num(d.context_limit) })}
+        {d.context_estimated ? ` · ${t(lang, "ctxEstimated")}` : ""}
       </p>
+
+      {d.compaction ? (
+        <div>
+          <SectionTitle title={t(lang, "compactSummary")} />
+          <p className="mb-2 text-[12px] text-[var(--muted)]">
+            {fmt(t(lang, "compactCovered"), { n: d.compaction.covered })}
+            {d.compaction.at ? ` · ${d.compaction.at}` : ""}
+          </p>
+          <p className={`whitespace-pre-wrap text-[13px] ${open ? "" : "line-clamp-4"}`}>{d.compaction.text}</p>
+          <Button size="sm" variant="ghost" className="mt-1 -ml-2" onPress={() => setOpen(!open)}>
+            {t(lang, open ? "showLess" : "showMore")}
+          </Button>
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-2 gap-x-4 gap-y-4">
         <Cell label={t(lang, "dSession")}>{`${id.slice(0, 8)}…${id.slice(-4)}`}</Cell>
