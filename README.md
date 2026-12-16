@@ -73,8 +73,44 @@ export STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
 ollama list   # qwen3:8b と qwen2.5:7b が必要
 ```
 
-`qwen3:8b` は思考（think）を無効化して使います。`qwen2.5-coder:7b` は選択肢に出しません。
+`qwen3:8b` は既定で思考（think）を無効化して使います（Effort を Deep にすると有効）。`qwen2.5-coder:7b` はチャット（Chat）モードのモデル選択だけに出ます。RAG には出ません。
 `OLLAMA_MAX_LOADED_MODELS=1` を推奨します（16GB unified RAM）。
+
+### 2.3 起動コマンド（毎回）
+
+ターミナルを2つ使います。
+
+**1. Ollama を起動**（メニューバーの Ollama アプリが動いていれば不要。`address already in use` と出たら既に起動済みです）
+
+```bash
+OLLAMA_MAX_LOADED_MODELS=1 ollama serve
+```
+
+モデルの確認と、足りない場合の取得（取得にはインターネットが必要）:
+
+```bash
+ollama list
+ollama pull qwen3:8b
+ollama pull qwen2.5:7b
+ollama pull qwen2.5-coder:7b   # Chat モードのコード用（任意）
+```
+
+**2. JJDA アプリを起動**
+
+```bash
+cd ~/Desktop/jjda-rag
+HF_HUB_OFFLINE=1 .venv/bin/python server.py
+```
+
+ブラウザで `http://127.0.0.1:8600` を開きます（ループバック限定）。画面は `web/dist` のビルド済みファイルです。
+フロントエンド（`web/src`）を変更したときだけ、次でビルドし直してブラウザを再読み込みします。サーバーの再起動は不要です。
+
+```bash
+cd ~/Desktop/jjda-rag/web && npm install && npm run build
+```
+
+`server.py`（バックエンド）を変更したときは、ターミナルで `Ctrl+C` してから上の起動コマンドを再実行します。
+スキャンPDFのOCRを使うときは `JJDA_ALLOW_OCR=1` を先頭に付けます（第5節）。
 
 ## 3. 使い方
 

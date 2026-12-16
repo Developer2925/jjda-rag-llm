@@ -153,16 +153,75 @@ body {
 }
 .code-block pre {
   margin: 0;
-  padding: 12px 14px;
-  overflow-x: auto;
-  white-space: pre;
-  overflow-wrap: normal;
-  word-break: normal;
+  padding: 10px 0 12px;
+  overflow: auto;
   tab-size: 2;
   font: 13px/22px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   color: var(--foreground);
+  outline: none;
 }
-.code-block pre code { background: none; padding: 0; font: inherit; }
+.code-block pre:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 60%, transparent); }
+.code-block pre[data-folded] {
+  max-height: 24rem;
+  overflow-y: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 3rem), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 3rem), transparent);
+}
+.code-block pre code {
+  display: block;
+  min-width: max-content;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-variant-ligatures: none;
+}
+.code-block pre[data-wrap] code { min-width: 0; }
+.code-block .cl {
+  display: block;
+  min-height: 22px;
+  padding: 0 14px;
+  white-space: pre;
+}
+.code-block pre[data-wrap] .cl { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-block code[data-numbered] .cl {
+  display: grid;
+  grid-template-columns: var(--gutter) minmax(0, 1fr);
+  column-gap: 14px;
+}
+/* The number is drawn by CSS, so a selection or Copy never includes it. */
+.code-block code[data-numbered] { counter-reset: line; }
+.code-block code[data-numbered] .cl::before {
+  counter-increment: line;
+  content: counter(line) / "";
+  text-align: end;
+  color: var(--muted);
+  opacity: 0.7;
+  user-select: none;
+}
+.code-block .cl__t { min-width: 0; }
+.code-block .cl[data-variant="added"] { background: color-mix(in oklab, var(--success) 14%, transparent); }
+.code-block .cl[data-variant="removed"] { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.code-block__foot { display: flex; justify-content: center; border-top: 1px solid var(--border); padding: 2px; }
+
+/* Syntax colours (GitHub palettes). Classes only, set from token names the highlighter returns. */
+.code-block {
+  --tok-keyword: #cf222e; --tok-string: #0a3069; --tok-comment: #6e7781; --tok-function: #8250df;
+  --tok-number: #0550ae; --tok-type: #953800; --tok-tag: #116329; --tok-meta: #0550ae;
+}
+.dark .code-block {
+  --tok-keyword: #ff7b72; --tok-string: #a5d6ff; --tok-comment: #8b949e; --tok-function: #d2a8ff;
+  --tok-number: #79c0ff; --tok-type: #ffa657; --tok-tag: #7ee787; --tok-meta: #79c0ff;
+}
+.code-block .tok-keyword, .code-block .tok-operator { color: var(--tok-keyword); }
+.code-block .tok-string, .code-block .tok-link { color: var(--tok-string); }
+.code-block .tok-comment { color: var(--tok-comment); font-style: italic; }
+.code-block .tok-function, .code-block .tok-command { color: var(--tok-function); }
+.code-block .tok-number, .code-block .tok-literal, .code-block .tok-property, .code-block .tok-attr,
+.code-block .tok-meta { color: var(--tok-number); }
+.code-block .tok-type, .code-block .tok-variable { color: var(--tok-type); }
+.code-block .tok-tag, .code-block .tok-selector, .code-block .tok-inserted { color: var(--tok-tag); }
+.code-block .tok-deleted { color: var(--danger); }
+.code-block .tok-heading { color: var(--tok-number); font-weight: 600; }
 
 /* Fields (Input, TextArea, Select trigger, composer card): no border, no shadow, no focus
    ring (user request, decision log 14). They stay findable through a tinted fill that
