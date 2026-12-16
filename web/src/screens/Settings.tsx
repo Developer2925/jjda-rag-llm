@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Button, Chip, Switch, Tabs, ToggleButton, ToggleButtonGroup } from "@heroui/react";
+import { Desktop, Moon, Sun } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
 import type { Status } from "../api";
 import type { ThemeMode } from "../components/Sidebar";
@@ -8,6 +9,8 @@ import { Scroll } from "../components/Scroll";
 // Neutral segmented control: selected segment is raised, never accent-tinted.
 const SEG =
   "h-8 min-w-0 rounded-md! bg-transparent px-3 text-[13px] text-default-foreground data-[selected=true]:bg-surface data-[selected=true]:text-foreground";
+
+const SEG_ICON = SEG.replace("px-3", "w-9 px-0");
 
 type Props = {
   lang: Lang;
@@ -42,7 +45,7 @@ function Row({ label, help, children }: { label: string; help?: string; children
 }
 
 const Rows = ({ children }: { children: ReactNode }) => (
-  <div className="divide-y divide-[var(--separator)] border-y border-[var(--separator)]">{children}</div>
+  <div className="divide-y divide-[var(--separator)]">{children}</div>
 );
 
 const mono = (text: ReactNode) => <span className="font-mono text-[13px]">{text}</span>;
@@ -124,9 +127,15 @@ export function Settings({
                     aria-label={t(lang, "themeLabel")}
                     className="w-fit gap-0.5 rounded-lg bg-default p-0.5"
                   >
-                    <ToggleButton id="system" className={SEG}>{t(lang, "themeSystem")}</ToggleButton>
-                    <ToggleButton id="light" className={SEG}>{t(lang, "themeLight")}</ToggleButton>
-                    <ToggleButton id="dark" className={SEG}>{t(lang, "themeDark")}</ToggleButton>
+                    <ToggleButton id="system" aria-label={t(lang, "themeSystem")} className={SEG_ICON}>
+                      <Desktop size={16} />
+                    </ToggleButton>
+                    <ToggleButton id="light" aria-label={t(lang, "themeLight")} className={SEG_ICON}>
+                      <Sun size={16} />
+                    </ToggleButton>
+                    <ToggleButton id="dark" aria-label={t(lang, "themeDark")} className={SEG_ICON}>
+                      <Moon size={16} />
+                    </ToggleButton>
                   </ToggleButtonGroup>
                 </Row>
                 <Row label={t(lang, "setPanelLabel")} help={t(lang, "setPanelHelp")}>
