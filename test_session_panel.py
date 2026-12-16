@@ -601,6 +601,53 @@ def _():
     assert mdb.get_setting("ocr") == "0"
 
 
+@check("pin  pinned sessions list first, keep their own order, and pinning does not touch updated_at")
+def _():
+    a = mdb.create_session("old", kind="chat")
+    b = mdb.create_session("middle", kind="chat")
+    c = mdb.create_session("new", kind="chat")
+    other = mdb.create_session("rag one", kind="rag")
+    with mdb.get_conn() as conn:  # a fixed order: a oldest, c newest
+        for i, sid in enumerate((a, b, c)):
+            conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (f"2026-01-0{i + 1}T00:00:00", sid))
+    ids = lambda kind: [x["id"] for x in mdb.list_sessions(kind) if x["id"] in (a, b, c, other)]
+    assert ids("chat") == [c, b, a] and all(x["pinned"] == 0 for x in mdb.list_sessions("chat"))
+    before = mdb.get_session(a)["updated_at"]
+    mdb.set_session_pinned(a, True)
+    assert ids("chat") == [a, c, b]  # pinned first, then by recency
+    assert mdb.get_session(a)["updated_at"] == before and mdb.get_session(a)["pinned"] == 1
+    mdb.set_session_pinned(b, True)
+    assert ids("chat") == [b, a, c]  # pinned ones are ordered by recency too
+    assert ids("rag") == [other]  # another list is untouched
+    mdb.set_session_pinned(a, False)
+    mdb.set_session_pinned(b, False)
+    assert ids("chat") == [c, b, a]
+    mdb.set_session_pinned("00000000-0000-4000-8000-000000000000", True)  # unknown id: nothing happens
+    for sid in (a, b, c, other):
+        mdb.delete_session(sid)
+
+
+@check("pin2 a database made before pinning gets the column and every session starts unpinned")
+def _():
+    old = TMP / "before_pin.db"
+    con = sqlite3.connect(old)
+    con.executescript(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, affected_party TEXT NOT NULL DEFAULT 'patient',"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+        "INSERT INTO sessions VALUES ('x', 'legacy', 'patient', '2025-01-01', '2025-01-01');"
+    )
+    con.commit()
+    con.close()
+    keep = mdb.DB_PATH
+    mdb.DB_PATH = old
+    try:
+        mdb.init_db()
+        rows = mdb.list_sessions()
+        assert [(r["title"], r["pinned"]) for r in rows] == [("legacy", 0)], rows
+    finally:
+        mdb.DB_PATH = keep
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

@@ -11,12 +11,14 @@ from __future__ import annotations
 import io
 import re
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pypdfium2 as pdfium
 
+import readers
 import rag_engine as rag
 
 MAX_ATTACH_BYTES = 20 * 1024 * 1024
@@ -28,6 +30,8 @@ OCR_LONG_EDGE = 2600  # larger images are scaled down: OCR time grows with pixel
 MAX_ATTACH_CHARS = 200_000
 PREVIEW_LONG_EDGE = 1400  # px, longest side of a preview picture
 PREVIEW_QUALITY = 80
+PENDING_EDGE = 1000  # a PDF that is not attached yet is shown smaller: all its pages travel in one response
+PENDING_QUALITY = 70
 
 
 class AttachmentError(ValueError):
@@ -93,7 +97,7 @@ def _check_pdf(data: bytes) -> int:
         doc.close()
 
 
-def _render_previews(pdf_bytes: bytes) -> List[bytes]:
+def _render_previews(pdf_bytes: bytes, long_edge: int = PREVIEW_LONG_EDGE, quality: int = PREVIEW_QUALITY) -> List[bytes]:
     """One JPEG per page, drawn by pdfium from the checked PDF. Our own pixels (no metadata, no
     original bytes). Best effort: any failure gives [] and the preview falls back to the text."""
     out: List[bytes] = []
@@ -102,16 +106,38 @@ def _render_previews(pdf_bytes: bytes) -> List[bytes]:
         try:
             for i in range(len(doc)):
                 width, height = doc[i].get_size()
-                scale = min(PREVIEW_LONG_EDGE / max(width, height), 4.0)
+                scale = min(long_edge / max(width, height), 4.0)
                 image = doc[i].render(scale=scale).to_pil().convert("RGB")
                 buf = io.BytesIO()
-                image.save(buf, "JPEG", quality=PREVIEW_QUALITY, optimize=True)
+                image.save(buf, "JPEG", quality=quality, optimize=True)
                 out.append(buf.getvalue())
         finally:
             doc.close()
     except Exception:  # noqa: BLE001
         return []
     return out
+
+
+def preview_file(filename: str, data: bytes) -> Dict[str, Any]:
+    """What the preview panel shows for a file that is picked but not attached yet: page pictures for a PDF,
+    page texts for txt, md, json, csv and docx. Reads nothing into the chat, keeps nothing. Same size, type and
+    page limits as an attachment; a scan may be shown, it is only drawn. A picture is shown by the browser itself.
+    Raises AttachmentError."""
+    if not data:
+        raise AttachmentError("empty_file")
+    if len(data) > MAX_ATTACH_BYTES:
+        raise AttachmentError("too_large", 413)
+    kind = sniff(data)
+    if kind == "pdf":
+        _check_pdf(data)
+        images = _render_previews(data, PENDING_EDGE, PENDING_QUALITY)
+        if not images:
+            raise AttachmentError("bad_file")
+        return {"kind": "pdf", "images": images, "texts": []}
+    if kind is not None:
+        raise AttachmentError("unsupported_type", 415)
+    found = read_text_file(filename, data)
+    return {"kind": found["kind"], "images": [], "texts": found["pages"]}
 
 
 _BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
@@ -127,16 +153,41 @@ def _clean(text: str) -> str:
     return "".join(ch for ch in text if ch in "\n\t" or ch >= " ").strip()
 
 
+_NAME_BAD = set('<>:"|?*')
+_NAME_DROP = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}  # control, direction/zero-width, private use, unassigned, line breaks
+
+
+def clean_name(filename: Optional[str]) -> str:
+    """A name to show and store: Japanese and spaces kept, folders removed, characters that could hide or break
+    things replaced by "_", at most 120 characters with the extension kept. Display only: what a file is comes
+    from its content (or the extension allowlist), never from this."""
+    base = re.split(r"[\\/]", str(filename or ""))[-1]
+    out = []
+    for ch in unicodedata.normalize("NFC", base):
+        cat = unicodedata.category(ch)
+        if cat == "Zs":
+            out.append(" ")
+        elif cat in _NAME_DROP or ch in _NAME_BAD:
+            out.append("_")
+        else:
+            out.append(ch)
+    name = re.sub(r" +", " ", "".join(out)).strip("._ ")
+    ext = re.search(r"\.[A-Za-z0-9]{1,5}$", name)
+    tail = ext.group() if ext else ""
+    name = (name[: len(name) - len(tail)][: 120 - len(tail)].rstrip("._ ") + tail) if name else ""
+    return name or "upload"
+
+
 def extract(filename: str, data: bytes) -> Dict[str, Any]:
     """Read the file to page texts. Raises AttachmentError. Blocking (OCR can take minutes)."""
     if not data:
         raise AttachmentError("empty_file")
     if len(data) > MAX_ATTACH_BYTES:
         raise AttachmentError("too_large", 413)
-    kind = sniff(data)
+    kind = sniff(data)  # what the bytes are wins over what the name says
     if kind is None:
-        raise AttachmentError("unsupported_type", 415)
-    name = rag.sanitize_filename(filename)
+        return _extract_text(filename, data)
+    name = clean_name(filename)
     pdf_bytes = data if kind == "pdf" else _image_to_pdf(data)
     page_count = _check_pdf(pdf_bytes)
     images = _render_previews(pdf_bytes)
@@ -166,6 +217,25 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
     if not kept:
         raise AttachmentError("no_text", 422)
     return {"name": name, "kind": kind, "method": method, "pages": kept, "truncated": truncated, "images": images}
+
+
+def read_text_file(filename: str, data: bytes) -> Dict[str, Any]:
+    """txt, md, json, csv or docx to page texts. Raises AttachmentError. Nothing here is slow."""
+    kind = readers.kind_for(filename, data)
+    if kind is None:
+        raise AttachmentError("unsupported_type", 415)
+    try:
+        pages, cut = readers.read(kind, data)
+    except readers.ReadError as exc:
+        raise AttachmentError(exc.code, exc.status) from exc
+    kept, truncated = _page_texts(pages, "text")
+    if not kept:
+        raise AttachmentError("no_text", 422)
+    return {"name": clean_name(filename), "kind": kind, "method": "text", "pages": kept,
+            "truncated": truncated or cut, "images": []}
+
+
+_extract_text = read_text_file
 
 
 def _page_texts(pages: List[Dict[str, Any]], method: str) -> Any:

@@ -205,6 +205,93 @@ def _():
     restore()
 
 
+# ---------------------------------------------------------------- section notes, number check
+@check("g  a long file: the answer keeps every part's note with its pages, after the overview")
+def _():
+    pgs = pages_of(12, 900)
+    sid, aid = new_session_with_file(pgs)
+
+    def reply(n, system, user):
+        return f"NOTE-{n}" if "の一部" in system else "OVERVIEW"
+
+    fake_model(reply)
+    events = run(sid, aid)
+    parts = mdb.split_parts(pgs, mdb.summary_part_chars(MODEL))
+    answer = mdb.get_messages(sid)[1]["content"]
+    assert answer.startswith("OVERVIEW")
+    pos = -1
+    for i, part in enumerate(parts, 1):
+        assert f"NOTE-{i}" in answer, i
+        label = f"p.{part['first']}" if part["first"] == part["last"] else f"p.{part['first']}\u2013{part['last']}"
+        assert label in answer, label
+        assert answer.index(f"NOTE-{i}") > pos  # page order
+        pos = answer.index(f"NOTE-{i}")
+    assert "節ごと" in answer
+    assert events[-1]["chars"] == len(answer)
+    restore()
+
+
+@check("g2 the overview call is asked for an overview only; topics come from the notes")
+def _():
+    sid, aid = new_session_with_file(pages_of(8, 900))
+    fake_model(lambda n, s, u: "x")
+    run(sid, aid, lang="en")
+    final_system = CALLS[-1][0]
+    assert "Overview" in final_system and "Bullets per topic" not in final_system
+    restore()
+    sid, aid = new_session_with_file(pages_of(1, 100))  # one call: the whole file, so topics are asked for
+    fake_model(lambda n, s, u: "x")
+    run(sid, aid, lang="en")
+    assert "Bullets per topic" in CALLS[0][0]
+    restore()
+
+
+@check("g3 unverified_numbers: only numbers of two or more digits that the source lacks")
+def _():
+    src = "[p.43]\nRailway は 1,428 件、1.85%、約 74 万ドル。2026 年 11 月 7 日。"
+    f = mdb.unverified_numbers
+    assert f("1428 件と 1.85% (p.43)", src) == []  # comma-free, page ref ignored
+    assert f("- 1,425 件 (p.43–44)", src) == ["1,425"]
+    assert f("1. 概要\n2. 次に 7 件", src) == []  # list numbers and single digits are not checked
+    assert f("１,４２８件", src) == []  # full-width digits are normalized
+    assert f("900 本", src) == ["900"]
+    assert f("1,425 と 1,425 と 3300", src) == ["1,425", "3300"]  # once each, in order
+    assert f("", src) == []
+
+
+@check("g4 a number a part's note invented is flagged under that note, a copied one is not")
+def _():
+    pgs = [{"page": i + 1, "text": f"ページ{i + 1}。件数は1,428件です。" + "あ" * 900} for i in range(6)]
+    sid, aid = new_session_with_file(pgs)
+
+    def reply(n, system, user):
+        if "の一部" in system:
+            return "- 1,425 件 (p.1)" if n == 1 else "- 1,428 件 (p.3)"
+        return "概要です。"
+
+    fake_model(reply)
+    run(sid, aid)
+    answer = mdb.get_messages(sid)[1]["content"]
+    assert answer.count("見つからない数値") == 1
+    blocks = answer.split("**p.")[1:]  # one block per part note
+    bad = [b for b in blocks if "1,425" in b]
+    good = [b for b in blocks if "1,428 件" in b]
+    assert len(bad) == 1 and "見つからない数値: 1,425" in bad[0]
+    assert good and all("見つからない数値" not in b for b in good)
+    restore()
+
+
+@check("g5 the overview is checked against the whole file; English wording")
+def _():
+    sid, aid = new_session_with_file([{"page": 1, "text": "The count is 1,428 hosts."}])
+    fake_model(lambda n, s, u: "About 1,425 hosts and 1,428 hosts.")
+    run(sid, aid, lang="en")
+    answer = mdb.get_messages(sid)[1]["content"]
+    assert "not found in the source" in answer and "1,425" in answer.split("not found in the source")[1]
+    assert "1,428" not in answer.split("not found in the source")[1]
+    restore()
+
+
 # ---------------------------------------------------------------- failure
 @check("e  stopped: nothing is stored")
 def _():

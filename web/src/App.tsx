@@ -16,6 +16,7 @@ import {
   getStatus,
   listAgents,
   listSessions,
+  pinSession,
   listSkills,
   searchSessions,
   setModelAutoCompact,
@@ -270,9 +271,10 @@ export default function App() {
     }
   };
 
-  const summarizeNow = async (attachmentId: number, name: string) => {
-    const outcome = await chat.summarize(attachmentId, name, chat.state.model, lang);
+  const summarizeNow = async (attachmentId: number, name: string, model = chat.state.model) => {
+    const outcome = await chat.summarize(attachmentId, name, model, lang);
     if (outcome === "stopped") toast(t(lang, "summaryStopped"), { timeout: 3000 });
+    return outcome;
   };
 
   // Sent from Home. Files need a session to live in, so one is made first and the request goes into it.
@@ -283,12 +285,14 @@ export default function App() {
     model: string,
     files: File[],
     progress: (name: string) => void,
+    summarize?: File,
   ): Promise<string | null> => {
     if (files.length === 0) {
       void chat.send(text, skillId, model);
       return null;
     }
     const sent: MsgFile[] = [];
+    let target: { id: number; name: string } | null = null;
     const made = await createSession(mode).catch(() => null);
     if (!made) return "attach_failed";
     for (const file of files) {
@@ -296,12 +300,26 @@ export default function App() {
       try {
         const up = await uploadAttachment(made.id, file);
         sent.push({ id: up.id, name: up.name, kind: up.kind, images: 1 }); // pictures are checked when the chat is read back
+        if (file === summarize) target = { id: up.id, name: up.name };
       } catch (err) {
         await deleteSession(made.id).catch(() => undefined);
         return err instanceof ApiError ? err.message : "attach_failed";
       }
     }
     chat.adopt(made.id);
+    if (target) {
+      const { id, name } = target;
+      void (async () => {
+        const outcome = await summarizeNow(id, name, model);
+        if (outcome === "ok") return;
+        // Nothing was written, and a chat with no messages is not kept: drop it and go back to Home.
+        await deleteSession(made.id).catch(() => undefined);
+        chat.reset();
+        navigate({ view: "chat", sessionId: null }, true);
+        if (outcome === "error") toast(t(lang, "summaryFailed"), { variant: "danger", timeout: 5000 });
+      })();
+      return null;
+    }
     void chat.send(text, skillId, model, false, sent);
     return null;
   };
@@ -342,6 +360,11 @@ export default function App() {
         navigate({ view: "chat", sessionId: null });
       }}
       onOpenSession={(id) => navigate({ view: "chat", sessionId: id })}
+      onPinSession={(id, pinned) => {
+        void pinSession(id, pinned)
+          .catch(() => toast(t(lang, "pinFailed"), { variant: "danger", timeout: 4000 }))
+          .then(() => reloadSessions());
+      }}
       onDeleteSession={(id) => {
         void deleteSession(id)
           .catch(() => undefined)

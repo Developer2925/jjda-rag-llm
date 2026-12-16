@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit",
     "check:palettes": "node --experimental-strip-types checks/palettes.check.ts",
     "check:autocompact": "node --experimental-strip-types checks/autocompact.check.ts",
-    "check:route": "node --experimental-strip-types checks/route.check.ts"
+    "check:route": "node --experimental-strip-types checks/route.check.ts",
+    "check:csv": "node --experimental-strip-types checks/csv.check.ts"
   },
   "dependencies": {
     "@fontsource-variable/geist": "5.3.1",

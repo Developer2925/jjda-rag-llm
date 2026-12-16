@@ -47,7 +47,7 @@ export type Citation = {
 };
 
 export type SessionKind = "rag" | "chat";
-export type Session = { id: string; title: string; affected_party: string; updated_at?: string; kind?: SessionKind };
+export type Session = { id: string; title: string; affected_party: string; updated_at?: string; kind?: SessionKind; /** 1 when pinned (listed first). */ pinned?: number };
 export type SearchHit = { id: string; title: string; updated_at?: string; kind: SessionKind; snippet: string };
 export type TurnMetrics = {
   total_ms: number | null;
@@ -228,6 +228,7 @@ export const exportUrl = (id: string, format: ExportFormat) =>
   `/api/sessions/${id}/export?format=${format}`;
 export const createSession = (kind: SessionKind) =>
   request<{ id: string }>("POST", "/api/sessions", { title: "New chat", kind });
+export const pinSession = (id: string, pinned: boolean) => request<{ ok: boolean }>("PATCH", `/api/sessions/${id}`, { pinned });
 export const deleteSession = (id: string) => request<{ ok: boolean }>("DELETE", `/api/sessions/${id}`);
 export const getLibrary = () =>
   request<{ volumes: Volume[]; chunks: number }>("GET", "/api/library");
@@ -320,10 +321,14 @@ export function upload(file: File, onEvent: (e: SseEvent) => void) {
   return stream("/api/upload", { headers: WRITE_HEADERS, body: form }, onEvent);
 }
 
+/** What an attached file is, decided by the server from its content. */
+export type FileKind = "pdf" | "png" | "jpeg" | "txt" | "md" | "json" | "csv" | "docx";
+/** Kinds with no page pictures: their pages are plain text. */
+export const TEXT_KINDS: readonly string[] = ["txt", "md", "json", "csv", "docx"];
 export type Attachment = {
   id: number;
   name: string;
-  kind: "pdf" | "png" | "jpeg";
+  kind: FileKind;
   method: "text" | "ocr";
   pages: number;
   chars: number;
@@ -332,7 +337,7 @@ export type Attachment = {
   message_id?: number | null;
 };
 /** A file shown on the message it was sent with. */
-export type MsgFile = { id: number; name: string; kind: "pdf" | "png" | "jpeg"; images: number };
+export type MsgFile = { id: number; name: string; kind: FileKind; images: number };
 export const listAttachments = (id: string) =>
   request<{ attachments: Attachment[]; max: number }>("GET", `/api/sessions/${id}/attachments`);
 export type AttachmentText = Attachment & { pages_text: { page: number; text: string }[]; images: number[] };
@@ -385,6 +390,16 @@ export const STORAGE_DELETE_BATCH = 200;
 export const deleteAttachment = (id: string, attachmentId: number) =>
   request<{ deleted: boolean }>("DELETE", `/api/sessions/${id}/attachments/${attachmentId}`);
 /** Read one file to text on this Mac and attach it to the chat. Slow for scans (OCR). */
+/** What a picked file looks like before it is sent: page pictures (PDF, data: URLs) or page texts. Nothing is kept. */
+export type FilePreview = { kind: FileKind; images: string[]; texts: { page: number; text: string }[] };
+export async function previewFile(file: File): Promise<FilePreview> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/preview", { method: "POST", headers: WRITE_HEADERS, body: form });
+  if (!res.ok) throw await failure(res);
+  return (await res.json()) as FilePreview;
+}
+
 export async function uploadAttachment(id: string, file: File): Promise<Attachment> {
   const form = new FormData();
   form.append("file", file);

@@ -408,3 +408,39 @@ textarea::-webkit-scrollbar-thumb {
 .thumb-check .checkbox__control {
   border-color: #4b5243;
 }
+
+/* Slim scrollbar for panels with scrolling content (preview panel). Colours follow the palette. */
+.app-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 55%, transparent) transparent;
+}
+@supports not (scrollbar-color: auto) {
+  .app-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .app-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .app-scroll::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--muted) 55%, transparent);
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+}
+
+/* "Open now" light in the session list: a slow pulse of opacity only; still when motion is reduced. */
+.live-dot {
+  animation: live-dot 1.8s ease-in-out infinite;
+}
+@keyframes live-dot {
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-dot {
+    animation: none;
+  }
+}

@@ -1321,6 +1321,7 @@ def init_db() -> None:
             ("instructions", "TEXT"),  # the user's rules for this chat
             ("language", "TEXT"),  # "en" or "ja"; empty means follow the global setting
             ("kind", "TEXT NOT NULL DEFAULT 'rag'"),  # "rag" (sources only) or "chat" (general assistant)
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),  # 1: listed first in its sidebar list
         ):
             if column not in have:
                 conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
@@ -1344,8 +1345,8 @@ def list_sessions(kind: Optional[str] = None) -> List[Dict[str, Any]]:
     where, args = ("WHERE kind = ?", (kind,)) if kind in SESSION_KINDS else ("", ())
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, title, affected_party, created_at, updated_at, kind"
-            f" FROM sessions {where} ORDER BY updated_at DESC, created_at DESC",
+            "SELECT id, title, affected_party, created_at, updated_at, kind, pinned"
+            f" FROM sessions {where} ORDER BY pinned DESC, updated_at DESC, created_at DESC",
             args,
         ).fetchall()
     return [dict(row) for row in rows]
@@ -1401,7 +1402,7 @@ def get_session(session_id: str) -> Optional[Dict[str, Any]]:
         return None
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT id, title, affected_party, created_at, updated_at, kind"
+            "SELECT id, title, affected_party, created_at, updated_at, kind, pinned"
             " FROM sessions WHERE id = ?",
             (session_id,),
         ).fetchone()
@@ -1414,6 +1415,12 @@ def rename_session(session_id: str, title: str) -> None:
             "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
             ((title or "").strip()[:120] or "無題", _now(), session_id),
         )
+
+
+def set_session_pinned(session_id: str, pinned: bool) -> None:
+    """Pin or unpin. Does not touch updated_at: pinning is not activity, so the order of the rest stays."""
+    with get_conn() as conn:
+        conn.execute("UPDATE sessions SET pinned = ? WHERE id = ?", (1 if pinned else 0, session_id))
 
 
 def set_session_party(session_id: str, affected_party: str) -> None:
@@ -1600,6 +1607,11 @@ _SUMMARY_TEXT = {
         "重複をまとめ、ページ表記 (p.N) を残したまま、500字以内の箇条書き1つに統合してください。\n",
         "final": "あなたは資料の要約担当です。次に示すのは資料の本文、または本文を順に要約したメモです。資料全体の要約を書いてください。\n"
         "形式:\n1. 概要（2〜3文）\n2. トピックごとの箇条書き（見出し／要点／該当ページ (p.N)）\n3. 重要ポイント（最大3つ）\n",
+        "final_overview": "あなたは資料の要約担当です。次に示すのは、長い資料を順に要約したメモです。資料全体の要約を書いてください。\n"
+        "トピックごとの内容は別にメモとして付けるので、ここには書かないこと。\n"
+        "形式:\n1. 概要（2〜3文）\n2. 重要ポイント（最大3つ）\n",
+        "sections": "**節ごとのメモ（原文の該当ページ付き）**",
+        "unverified": "※要確認：原文のこの部分に見つからない数値: {nums}",
         "chunk": "【資料の一部（p.{first}–{last}）】\n",
         "note": "【メモ{i}（p.{first}–{last}）】\n",
         "whole": "【資料本文】\n",
@@ -1620,6 +1632,11 @@ _SUMMARY_TEXT = {
         "Merge them into one bullet list of at most 300 words: join duplicates and keep the page marks (p.N).\n",
         "final": "You summarize documents. Below is the text of a document, or notes that summarize it in order. Write a summary of the whole document.\n"
         "Format:\n1. Overview (2-3 sentences)\n2. Bullets per topic (heading / key points / page (p.N))\n3. Key points (at most 3)\n",
+        "final_overview": "You summarize documents. Below are notes that summarize a long document in order. Write a summary of the whole document.\n"
+        "The topic-by-topic content is attached separately as notes, so leave it out here.\n"
+        "Format:\n1. Overview (2-3 sentences)\n2. Key points (at most 3)\n",
+        "sections": "**Section notes (with pages of the original)**",
+        "unverified": "Check: numbers not found in the source for this part: {nums}",
         "chunk": "[Part of the file (p.{first}-{last})]\n",
         "note": "[Note {i} (p.{first}-{last})]\n",
         "whole": "[Text of the file]\n",
@@ -1628,6 +1645,30 @@ _SUMMARY_TEXT = {
         "cut": "\n\n(Note: the file is large, so only part of it was summarized.)",
     },
 }
+
+
+_NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_PAGE_REF_RE = re.compile(r"\(?\bp\.\s?\d+(?:\s?[,\u2013\u2014-]\s?(?:p\.\s?)?\d+)*\)?", re.I)
+_LIST_NUM_RE = re.compile(r"^\s*\d+[.)\uff0e\u3001]\s*", re.M)
+
+
+def _number_key(token: str) -> str:
+    return unicodedata.normalize("NFKC", token).replace(",", "").rstrip(".")
+
+
+def unverified_numbers(note: str, source: str) -> List[str]:
+    """Numbers of two or more digits in `note` that do not appear in `source` (commas and full-width digits
+    ignored; page marks and list numbers skipped). A small model sometimes changes a digit while copying; this
+    catches that, not a wrong meaning. Each number once, in order, as written in the note."""
+    text = _LIST_NUM_RE.sub("", _PAGE_REF_RE.sub(" ", unicodedata.normalize("NFKC", note or "")))
+    known = {_number_key(m.group()) for m in _NUM_RE.finditer(unicodedata.normalize("NFKC", source or ""))}
+    seen: List[str] = []
+    for m in _NUM_RE.finditer(text):
+        token = m.group().rstrip(",.")
+        key = _number_key(token)
+        if len(key.replace(".", "")) >= 2 and key not in known and token not in seen:
+            seen.append(token)
+    return seen
 
 
 def summary_part_chars(model: Optional[str]) -> int:
@@ -1722,6 +1763,8 @@ def summarize_attachment(
                 "text": ask(t["part"].format(first=part["first"], last=part["last"]), body, SUMMARY_PART_OUT),
             })
 
+        part_notes = list(notes)  # kept as they are: they go into the answer after the overview
+
         def render(items: List[Dict[str, Any]]) -> str:
             return "\n\n".join(
                 t["note"].format(i=k, first=it["first"], last=it["last"]) + it["text"] for k, it in enumerate(items, 1)
@@ -1751,10 +1794,26 @@ def summarize_attachment(
         if len(body) > limit:  # only if a model ignored the length asked for; never send a prompt past the window
             body = body[:limit]
         yield {"status": "progress", "stage": "final", "i": 1, "n": 1}
-        answer = ask(t["final"], title + body, SUMMARY_FINAL_OUT)
+        answer = ask(t["final_overview"], title + body, SUMMARY_FINAL_OUT)
 
     if not answer:
         raise SummaryError("empty_summary")
+    whole = "\n".join(p["text"] for p in parts)
+
+    def flag(note: str, source: str) -> str:
+        bad = unverified_numbers(note, source)
+        return "\n" + t["unverified"].format(nums=", ".join(bad)) if bad else ""
+
+    answer += flag(answer, whole)
+    if len(parts) > 1:
+        blocks = []
+        for note, part in zip(part_notes, parts):
+            if not note["text"]:
+                continue
+            pages = f"p.{note['first']}" if note["first"] == note["last"] else f"p.{note['first']}\u2013{note['last']}"
+            blocks.append(f"**{pages}**\n{note['text']}{flag(note['text'], part['text'])}")
+        if blocks:
+            answer += "\n\n" + t["sections"] + "\n\n" + "\n\n".join(blocks)
     if doc["truncated"]:
         answer += t["cut"]
     append_message(session_id, "user", t["ask"].format(name=doc["name"]))

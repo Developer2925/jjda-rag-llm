@@ -12,6 +12,7 @@ import json
 from contextlib import asynccontextmanager
 import logging
 import asyncio
+import base64
 import os
 import re
 import secrets
@@ -361,6 +362,10 @@ async def session_item(request: Request):
         if party not in ("patient", "visitor", "staff", "all"):
             return _bad("bad_party")
         await run_in_threadpool(mdb.set_session_party, session_id, party)
+    if "pinned" in data:
+        if not isinstance(data["pinned"], bool):
+            return _bad("bad_pinned")
+        await run_in_threadpool(mdb.set_session_pinned, session_id, data["pinned"])
     return JSONResponse({"ok": True})
 
 
@@ -653,6 +658,7 @@ async def session_instructions(request: Request):
 ATTACH_ERRORS = {  # stable codes for the UI; the HTTP status comes from AttachmentError
     "ocr_disabled", "empty_file", "too_large", "unsupported_type", "bad_file", "too_many_pages",
     "page_too_large", "too_much_text", "ocr_failed", "no_text", "image_too_large", "no_pictures",
+    "not_text", "bad_encoding",
 }
 
 
@@ -701,6 +707,32 @@ async def attachments_collection(request: Request):
     if summary is None:
         return _bad("not_found", 404)
     return JSONResponse(summary, status_code=201)
+
+
+async def api_preview(request: Request):
+    """What to show for a file that is picked but not attached yet: page pictures (data URLs) of a PDF, or
+    page texts of a txt, md, json, csv or docx. Stateless: stores nothing. Lets Home show the file before a chat exists."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > att.MAX_ATTACH_BYTES + 1_000_000:
+        return _bad("too_large", 413)
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "filename"):
+        return _bad("no_file")
+    data = await upload.read()
+    try:
+        found = await run_in_threadpool(att.preview_file, str(upload.filename or ""), data)
+    except att.AttachmentError as exc:
+        return _bad(exc.code if exc.code in ATTACH_ERRORS else "bad_file", exc.status)
+    except Exception:  # noqa: BLE001
+        LOG.exception("preview failed")
+        return _bad("attach_failed", 500)
+    urls = ["data:image/jpeg;base64," + base64.b64encode(b).decode("ascii") for b in found["images"]]
+    texts = [{"page": pg["page"], "text": pg["text"]} for pg in found["texts"]]
+    return JSONResponse(
+        {"kind": found["kind"], "pages": len(urls) or len(texts), "images": urls, "texts": texts},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def attachment_item(request: Request):
@@ -1542,6 +1574,7 @@ routes = [
     Route("/api/sessions/{session_id}/attachments", attachments_collection, methods=["GET", "POST"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}", attachment_item, methods=["GET", "DELETE"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}/page/{page}", attachment_page, methods=["GET"]),
+    Route("/api/preview", api_preview, methods=["POST"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}/ocr", attachment_reocr, methods=["POST"]),
     Route("/api/sessions/{session_id}/attachments/{attachment_id}/summary", attachment_summary, methods=["POST"]),
     Route("/api/storage", storage_list, methods=["GET"]),

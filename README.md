@@ -29,7 +29,7 @@
 - コードブロックの「ファイルとして保存」ボタンを実際のブラウザのダウンロードで確認していません。
 - 新しいボタンの日本語表示、最も狭いスマホ幅でのヘッダー。
 - `smoke_test.py`（旧 Streamlit 時代の8項目）は今回実行していません。サーバーが `qdrant_db/` を開いている間は、別プロセスで開けません。
-- `.webp` 画像は受け付けません（PDF・PNG・JPEG のみ）。
+- `.webp` 画像、古い `.doc`、Google ドキュメントは受け付けません。DOCX か PDF に書き出してください。
 
 ---
 
@@ -158,7 +158,7 @@ Ollama が止まっていると、モデルの選択肢が空になり、回答�
 
 | 画面 | できること |
 |---|---|
-| ホーム／チャット | 質問、スキル選択、モデル選択（RAGでは推奨チップ付き）、Effort（Fast／Deep：`qwen3:8b` の思考の切り替え）、ファイル添付（PDF・PNG・JPEG、1チャット5件） |
+| ホーム／チャット | 質問、スキル選択、モデル選択（RAGでは推奨チップ付き）、Effort（Fast／Deep：`qwen3:8b` の思考の切り替え）、ファイル添付（PDF・PNG・JPEG・TXT・MD・JSON・CSV・DOCX、1チャット5件。プレビューは右側のモーダル） |
 | 回答 | 出典ドロワー、コピー、編集して再送、実行中の停止・追加指示・待ち行列、コードブロック（言語の色付け、行番号、折り返し、保存、コピー、20行超は折りたたみ、diffは＋−を色分け） |
 | セッションパネル | 詳細、指示、回答ごとの指標（応答時間・コンテキスト使用量のグラフ）、書き出し（JSON／プロンプトとしてコピー） |
 | Skills | スキルの作成・編集・複製・削除。**From GitHub** で `https://github.com/<owner>/<repo>` を指定して `SKILL.md` を探し、内容を確認してから選んだものだけ保存 |
@@ -213,18 +213,20 @@ Ollama が止まっていると、モデルの選択肢が空になり、回答�
 
 ```bash
 cd ~/Desktop/jjda-rag
-.venv/bin/python test_server.py          # 54  API、セキュリティ境界、モード、Effort、スキル取得の経路
+.venv/bin/python test_server.py          # 66  API、セキュリティ境界、モード、Effort、スキル取得の経路
 .venv/bin/python test_modes.py           # 12  モデル一覧、思考の切り替え、プロンプト
 .venv/bin/python test_skill_install.py   # 8   URL、zip、制限、警告
-.venv/bin/python test_attachments.py     # 26  添付、OCR経路、再読み取り、保存、ページ数の上限
-.venv/bin/python test_summary.py         # 20  ファイルの要約（分割、統合、進捗、停止、保存）
-.venv/bin/python test_session_panel.py   # 21  詳細、指標、書き出し、Compact
+.venv/bin/python test_attachments.py     # 28  添付、OCR経路、再読み取り、保存、ページ数の上限、未添付PDFのプレビュー
+.venv/bin/python test_summary.py         # 25  ファイルの要約（分割、統合、節ごとのメモ、数値の照合、進捗、停止、保存）
+.venv/bin/python test_readers.py         # 22  txt/md/json/csv/docx の読み取り、文字コード、上限、拒否、プレビュー
+.venv/bin/python test_session_panel.py   # 23  詳細、指標、書き出し、Compact、ピン留め
 .venv/bin/python test_context.py         # 12  モデルごとのコンテキストウィンドウと自動圧縮の割合
 .venv/bin/python test_text_layer.py      # 19  PDFのテキスト層、スキャンの判定
 .venv/bin/python test_hardening.py       # 10  権限、PDF検査、要確認の検査
 cd web && npx tsc --noEmit
 node --experimental-strip-types checks/tokenize.check.ts
 node --experimental-strip-types checks/client.check.ts
+npm run check:csv
 npm run check:palettes
 .venv/bin/python eval_palette_repair.py   # 要Ollama。パレット修正の実機評価
 ```

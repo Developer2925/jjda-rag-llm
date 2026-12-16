@@ -769,6 +769,57 @@ def _():
         OCR["on"] = False
 
 
+@check("z  preview of a PDF that is not attached yet: page pictures as data URLs, nothing stored, same limits")
+def _():
+    import base64
+
+    url = "/api/preview"
+    before = server.mdb.get_conn().execute("SELECT COUNT(*) FROM attachments").fetchone()[0]
+    ok = client.post(url, files={"file": ("n.pdf", text_pdf(pages=3), "application/pdf")}, headers=ORIGIN)
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["pages"] == 3 and len(body["images"]) == 3
+    for item in body["images"]:
+        assert item.startswith("data:image/jpeg;base64,")
+        assert base64.b64decode(item.split(",", 1)[1])[:3] == b"\xff\xd8\xff"
+    assert ok.headers["cache-control"] == "no-store"
+    assert server.mdb.get_conn().execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == before
+    assert client.post(url, files={"file": ("n.pdf", text_pdf(), "application/pdf")}).status_code == 403
+    assert client.post(url, headers=ORIGIN).json() == {"error": "no_file"}
+    bad = client.post(url, files={"file": ("x.exe", b"MZ\x90\x00", "application/octet-stream")}, headers=ORIGIN)
+    assert bad.status_code == 415 and bad.json() == {"error": "unsupported_type"}
+    img = client.post(url, files={"file": ("a.png", image_bytes(), "image/png")}, headers=ORIGIN)
+    assert img.status_code == 415, "images are previewed in the browser, not here"
+    many = client.post(url, files={"file": ("m.pdf", text_pdf(pages=att.MAX_TEXT_PAGES + 1), "application/pdf")}, headers=ORIGIN)
+    assert many.status_code == 413 and many.json() == {"error": "too_many_pages"}
+    broken = client.post(url, files={"file": ("b.pdf", b"%PDF-1.4\nnot really", "application/pdf")}, headers=ORIGIN)
+    assert broken.status_code == 400 and broken.json() == {"error": "bad_file"}
+    # a long file may be previewed even when it is a scan: it is only drawn, never read by OCR
+    assert client.post(url, files={"file": ("s.pdf", scan_pdf(), "application/pdf")}, headers=ORIGIN).status_code == 200
+
+
+@check("z2 file names keep Japanese and spaces; paths, control and direction characters, and a cut extension are handled")
+def _():
+    import unicodedata
+
+    n = att.clean_name
+    assert n("AIセキュリティ短信 2026年12月号.pdf") == "AIセキュリティ短信 2026年12月号.pdf"
+    assert n(unicodedata.normalize("NFD", "ガイドライン.pdf")) == "ガイドライン.pdf"  # macOS file names are decomposed
+    assert n("../../etc/passwd.txt") == "passwd.txt" and n("C:\\Users\\x\\メモ.txt") == "メモ.txt"
+    assert n(".hidden.md") == "hidden.md" and n("  spaced   out .csv") == "spaced out.csv"
+    assert n("a\x00b\x1fc\u202edoc.pdf") == "a_b_c_doc.pdf"  # control and right-to-left override
+    assert n('a<b>"c"|d*?.txt') == "a_b__c__d.txt"
+    assert n("") == "upload" and n("...") == "upload" and n(None) == "upload"
+    long = n("あ" * 300 + ".docx")
+    assert long.endswith(".docx") and len(long) <= 120, len(long)  # the extension survives the cut
+    assert n("x" * 300) == "x" * 120
+    # it is still only a display name: the file type comes from the content or the extension allowlist
+    out = att.extract("メモ 2026.txt", "こんにちは".encode())
+    assert out["name"] == "メモ 2026.txt" and out["kind"] == "txt"
+    out = att.extract("診療記録.pdf", text_pdf())
+    assert out["name"] == "診療記録.pdf"
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

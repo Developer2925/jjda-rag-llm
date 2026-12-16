@@ -208,7 +208,7 @@ export function Composer({
         ref={fileRef}
         type="file"
         hidden
-        accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+        accept=".pdf,.png,.jpg,.jpeg,.txt,.md,.json,.csv,.docx,application/pdf,image/png,image/jpeg,text/plain,text/markdown,application/json,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         onChange={(event) => {
           const file = event.target.files?.[0];
           if (file) attach.onAdd(file);

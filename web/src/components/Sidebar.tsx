@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertDialog, Button, Dropdown, Label, SearchField, Tabs } from "@heroui/react";
-import { Book, BookOpenText, ChatCircle, DotsThree, GearSix, Plus, Robot, Sparkle } from "@phosphor-icons/react";
+import { Book, BookOpenText, ChatCircle, DotsThree, GearSix, PushPin, PushPinSlash, Plus, Robot, Sparkle, Trash } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
 import type { SearchHit, Session, SessionKind, Status } from "../api";
 import { Scroll } from "./Scroll";
@@ -18,6 +18,7 @@ type Props = {
   onNewChat: () => void;
   onOpenSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
+  onPinSession: (id: string, pinned: boolean) => void;
   mode: SessionKind;
   onMode: (mode: SessionKind) => void;
   query: string;
@@ -40,6 +41,11 @@ function Highlight({ text, query }: { text: string; query: string }) {
   );
 }
 
+/** The light of the chat that is open now. Decorative: the row itself carries aria-current. */
+function LiveDot() {
+  return <span aria-hidden="true" className="live-dot size-[7px] shrink-0 rounded-full" style={{ backgroundColor: "var(--success)" }} />;
+}
+
 // Active row = --default fill with normal text (not the accent-coloured secondary variant).
 const rowClass = (active: boolean) =>
   `w-full justify-start gap-2.5 px-2 ${active ? "bg-default text-foreground" : ""}`;
@@ -54,6 +60,7 @@ export function Sidebar({
   onNewChat,
   onOpenSession,
   onDeleteSession,
+  onPinSession,
   mode,
   onMode,
   query,
@@ -66,6 +73,51 @@ export function Sidebar({
   const listRef = useRef<HTMLDivElement>(null);
   const modeLabel = t(lang, mode === "rag" ? "modeRag" : "modeChat");
   const q = query.trim();
+  const pinned = sessions.filter((s) => s.pinned);
+  const recent = sessions.filter((s) => !s.pinned).slice(0, 30);
+  const row = (s: Session) => {
+    const open = view === "chat" && s.id === activeSessionId;
+    return (
+      <div key={s.id} className="group relative">
+        <Button
+          variant="ghost"
+          aria-current={open ? "true" : undefined}
+          className={`${rowClass(open)} pr-9`}
+          onPress={() => onOpenSession(s.id)}
+        >
+          {open ? <LiveDot /> : null}
+          <span className="truncate">{s.title}</span>
+          {s.pinned ? <PushPin size={13} weight="fill" aria-label={t(lang, "pinnedChats")} className="ml-auto shrink-0 text-[var(--muted)]" /> : null}
+        </Button>
+        <Dropdown>
+          <Button
+            isIconOnly
+            size="sm"
+            variant="ghost"
+            aria-label={t(lang, "openMenu")}
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 data-[pressed=true]:opacity-100"
+          >
+            <DotsThree size={18} weight="bold" />
+          </Button>
+          <Dropdown.Popover>
+            <Dropdown.Menu
+              aria-label={t(lang, "menu")}
+              onAction={(key) => (key === "pin" ? onPinSession(s.id, !s.pinned) : setPendingDelete(s.id))}
+            >
+              <Dropdown.Item id="pin" textValue={t(lang, s.pinned ? "unpinChat" : "pinChat")}>
+                {s.pinned ? <PushPinSlash size={16} /> : <PushPin size={16} />}
+                <Label>{t(lang, s.pinned ? "unpinChat" : "pinChat")}</Label>
+              </Dropdown.Item>
+              <Dropdown.Item id="delete" textValue={t(lang, "deleteChat")} variant="danger">
+                <Trash size={16} />
+                <Label>{t(lang, "deleteChat")}</Label>
+              </Dropdown.Item>
+            </Dropdown.Menu>
+          </Dropdown.Popover>
+        </Dropdown>
+      </div>
+    );
+  };
 
   // Cmd/Ctrl+K jumps to the search field.
   useEffect(() => {
@@ -167,13 +219,17 @@ export function Sidebar({
                 <Button
                   key={hit.id}
                   variant="ghost"
+                  aria-current={view === "chat" && hit.id === activeSessionId ? "true" : undefined}
                   className={`h-auto w-full flex-col items-start gap-0.5 px-2 py-2 text-left ${
                     view === "chat" && hit.id === activeSessionId ? "bg-default text-foreground" : ""
                   }`}
                   onPress={() => onOpenSession(hit.id)}
                 >
-                  <span className="w-full truncate text-[14px] font-medium">
-                    <Highlight text={hit.title} query={q} />
+                  <span className="flex w-full items-center gap-2 truncate text-[14px] font-medium">
+                    {view === "chat" && hit.id === activeSessionId ? <LiveDot /> : null}
+                    <span className="truncate">
+                      <Highlight text={hit.title} query={q} />
+                    </span>
                   </span>
                   {hit.snippet ? (
                     <span className="line-clamp-2 w-full whitespace-normal text-[12px] font-normal text-[var(--muted)]">
@@ -187,35 +243,14 @@ export function Sidebar({
         ) : sessions.length === 0 ? (
           <p className="px-2 py-1.5 text-[13px] text-[var(--muted)]">{t(lang, "noChats")}</p>
         ) : (
-          sessions.slice(0, 30).map((s) => (
-            <div key={s.id} className="group relative">
-              <Button
-                variant="ghost"
-                className={`${rowClass(view === "chat" && s.id === activeSessionId)} pr-9`}
-                onPress={() => onOpenSession(s.id)}
-              >
-                <span className="truncate">{s.title}</span>
-              </Button>
-              <Dropdown>
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t(lang, "openMenu")}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 data-[pressed=true]:opacity-100"
-                >
-                  <DotsThree size={18} weight="bold" />
-                </Button>
-                <Dropdown.Popover>
-                  <Dropdown.Menu aria-label={t(lang, "menu")} onAction={() => setPendingDelete(s.id)}>
-                    <Dropdown.Item id="delete" textValue={t(lang, "deleteChat")} variant="danger">
-                      <Label>{t(lang, "deleteChat")}</Label>
-                    </Dropdown.Item>
-                  </Dropdown.Menu>
-                </Dropdown.Popover>
-              </Dropdown>
-            </div>
-          ))
+          <>
+            {pinned.length > 0 ? <p className="px-2 pb-0.5 pt-1 text-[12px] text-[var(--muted)]">{t(lang, "pinnedChats")}</p> : null}
+            {pinned.map(row)}
+            {pinned.length > 0 && recent.length > 0 ? (
+              <p className="px-2 pb-0.5 pt-2 text-[12px] text-[var(--muted)]">{t(lang, "recentChats")}</p>
+            ) : null}
+            {recent.map(row)}
+          </>
         )}
       </Scroll>
 

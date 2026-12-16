@@ -107,6 +107,7 @@ export function Chat({
       if (seq === previewSeq.current)
         setPreview({
           name: full.name,
+          kind: full.kind,
           method: full.method,
           truncated: full.truncated,
           pages: full.pages_text,
@@ -408,7 +409,6 @@ export function Chat({
       <AttachmentPreview
         lang={lang}
         target={preview}
-        narrow={narrow}
         onRerun={() => void rerunOcr()}
         rerunning={rerunning}
         onSummarize={summarizeFile}

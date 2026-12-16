@@ -101,6 +101,9 @@ class FakeMDB:
     def set_session_party(self, session_id, party):
         return None
 
+    def set_session_pinned(self, session_id, pinned):
+        self.pinned = (getattr(self, "pinned", None) or []) + [(session_id, pinned)]
+
     def delete_session(self, session_id):
         return None
 
@@ -1652,6 +1655,22 @@ def _():
     assert server.mdb.auto_pct == {}, "refused requests change nothing"
     assert client.put(url, content=b"x", headers=ORIGIN).status_code == 400
     assert client.put(url, json={"model": "qwen3:8b", "percent": 50}).status_code == 403, "needs Origin and X-JJDA"
+
+
+@check("z27. Pin a session: PATCH pinned needs a real boolean, Origin and a good id")
+def _():
+    server, client = fresh_client()
+    url = f"/api/sessions/{SID}"
+    r = client.patch(url, json={"pinned": True}, headers=ORIGIN)
+    assert r.status_code == 200 and server.mdb.pinned == [(SID, True)], (r.status_code, r.text)
+    r = client.patch(url, json={"pinned": False}, headers=ORIGIN)
+    assert r.status_code == 200 and server.mdb.pinned[-1] == (SID, False)
+    for bad in (1, 0, "true", None, [], {}):
+        r = client.patch(url, json={"pinned": bad}, headers=ORIGIN)
+        assert r.status_code == 400 and r.json()["error"] == "bad_pinned", (bad, r.status_code, r.text)
+    assert len(server.mdb.pinned) == 2
+    assert client.patch(url, json={"pinned": True}).status_code == 403  # no Origin / X-JJDA
+    assert client.patch("/api/sessions/not-a-session-id", json={"pinned": True}, headers=ORIGIN).status_code == 400
 
 
 def main():

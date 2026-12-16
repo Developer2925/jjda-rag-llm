@@ -461,6 +461,7 @@ export function useChat(
       const runId = crypto.randomUUID();
       runRef.current = runId;
       patch({
+        sessionId: id, // a chat started from Home has no id in the screen state yet; this opens it
         busy: true,
         stage: "summarizing",
         summary: { name, stage: "starting", i: 0, n: 0, first: null, last: null, parts: 0 },

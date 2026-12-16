@@ -13,7 +13,6 @@ import {
   type StorageItem,
 } from "../api";
 import { AttachmentPreview, type PreviewTarget } from "./AttachmentPreview";
-import { NARROW, useMedia } from "../useMedia";
 
 function size(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -32,7 +31,6 @@ export function StoragePanel({ lang }: { lang: Lang }) {
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
   const seq = useRef(0);
-  const narrow = useMedia(NARROW);
 
   const load = useCallback(async () => {
     try {
@@ -314,7 +312,6 @@ export function StoragePanel({ lang }: { lang: Lang }) {
       <AttachmentPreview
         lang={lang}
         target={preview}
-        narrow={narrow}
         onClose={() => {
           seq.current += 1;
           setPreview(null);

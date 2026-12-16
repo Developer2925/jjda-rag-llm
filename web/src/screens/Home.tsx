@@ -3,11 +3,10 @@ import { Button, Surface, toast } from "@heroui/react";
 import { ArrowUpRight, Book, Sparkle } from "@phosphor-icons/react";
 import { Composer, type AttachProps } from "../components/Composer";
 import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
-import { NARROW, useMedia } from "../useMedia";
 import { DropOverlay } from "../components/DropOverlay";
 import { useScreenDrop } from "../useScreenDrop";
 import { t, type Lang } from "../i18n";
-import type { Effort, SessionKind, Skill, Status } from "../api";
+import { previewFile, type Effort, type SessionKind, type Skill, type Status } from "../api";
 
 type Props = {
   lang: Lang;
@@ -27,6 +26,8 @@ type Props = {
     model: string,
     files: File[],
     progress: (name: string) => void,
+    /** Summarize this one of the files instead of sending a request. */
+    summarize?: File,
   ) => Promise<string | null>;
   onOpenLibrary: () => void;
 };
@@ -43,7 +44,6 @@ export function Home({ lang, status, skills, busy, models, recommended, thinking
   const [files, setFiles] = useState<File[]>([]);
   const [preparing, setPreparing] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
-  const narrow = useMedia(NARROW);
 
   const send = async () => {
     const trimmed = text.trim();
@@ -60,6 +60,21 @@ export function Home({ lang, status, skills, busy, models, recommended, thinking
     setFiles([]);
   };
 
+  // Summarize needs the file read, so the session is made, the files are read, and the summary starts there.
+  const summarizePending = async () => {
+    const f = files.find((x) => x.name === preview?.name);
+    if (!f || preparing !== null || busy) return;
+    setPreview(null);
+    setPreparing(files[0].name);
+    const code = await onSend("", null, model, files, setPreparing, f);
+    setPreparing(null);
+    if (code) {
+      toast(t(lang, `attachErr_${code}` as "attachErr_fail") ?? t(lang, "attachErr_fail"), { timeout: 6000 });
+      return;
+    }
+    setFiles([]);
+  };
+
   // Files wait here; the session that holds them is made when the request is sent.
   const attach: AttachProps = {
     items: files.map((f, i) => ({ id: i, name: f.name, kind: "pdf", method: "text", pages: 0, chars: 0, truncated: false })),
@@ -72,8 +87,21 @@ export function Home({ lang, status, skills, busy, models, recommended, thinking
     onOpen: (index) => {
       const f = files[index];
       if (!f) return;
-      const target: PreviewTarget = { name: f.name, pendingKb: Math.max(1, Math.round(f.size / 1024)) };
+      const readable = /\.(pdf|txt|md|json|csv|docx)$/i.test(f.name);
+      const target: PreviewTarget = { name: f.name, pendingKb: Math.max(1, Math.round(f.size / 1024)), pendingBusy: readable };
       setPreview(target);
+      if (readable) {
+        // The server draws the pages or reads the text (nothing is kept); a failure just leaves the name and size.
+        previewFile(f)
+          .then((p) =>
+            setPreview((cur) =>
+              cur?.name === f.name
+                ? { ...target, pendingBusy: false, kind: p.kind, pendingPages: p.images, pendingTexts: p.texts }
+                : cur,
+            ),
+          )
+          .catch(() => setPreview((cur) => (cur?.name === f.name ? { ...target, pendingBusy: false } : cur)));
+      }
       if (/^image\/(png|jpeg)$/.test(f.type)) {
         const reader = new FileReader();
         reader.onload = () => {
@@ -167,7 +195,13 @@ export function Home({ lang, status, skills, busy, models, recommended, thinking
         {t(lang, "disclaimer")}
       </p>
 
-      <AttachmentPreview lang={lang} target={preview} narrow={narrow} onClose={() => setPreview(null)} />
+      <AttachmentPreview
+        lang={lang}
+        target={preview}
+        onClose={() => setPreview(null)}
+        onSummarize={() => void summarizePending()}
+        summarizeBusy={busy || preparing !== null}
+      />
     </main>
   );
 }
