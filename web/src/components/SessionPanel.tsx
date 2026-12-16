@@ -10,6 +10,7 @@ import {
   type Turn,
 } from "../api";
 import { fmt, t, type Lang } from "../i18n";
+import { jst } from "../time";
 import { Scroll } from "./Scroll";
 import { CheckStrip, LineChart, ScoreDots, StackedBars, type Check } from "./charts";
 
@@ -30,22 +31,6 @@ const WINDOW = 10; // turns drawn in the charts
 
 const num = (n: number | null | undefined) => (n === null || n === undefined ? "–" : n.toLocaleString("en-US"));
 const secs = (ms: number | null | undefined) => (ms === null || ms === undefined ? "–" : (ms / 1000).toFixed(1));
-
-function jst(stamp: string | undefined, lang: Lang) {
-  if (!stamp) return "–";
-  const d = new Date(stamp);
-  if (Number.isNaN(d.getTime())) return stamp;
-  const text = new Intl.DateTimeFormat(lang === "ja" ? "ja-JP" : "en-GB", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(d);
-  return `${text} JST`;
-}
 
 function Cell({ label, children }: { label: string; children: ReactNode }) {
   return (

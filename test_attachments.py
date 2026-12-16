@@ -363,6 +363,229 @@ def _():
         server.MAX_BODY_BYTES = old_cap
 
 
+@check("n. routes: GET one attachment returns its page texts; wrong chat, missing id and bad ids are refused")
+def _():
+    sid = new_session()
+    other = new_session()
+    url = f"/api/sessions/{sid}/attachments"
+    made = client.post(url, files={"file": ("memo.pdf", text_pdf(), "application/pdf")}, headers=ORIGIN).json()
+    one = client.get(f"{url}/{made['id']}")
+    assert one.status_code == 200, one.text
+    body = one.json()
+    assert body["id"] == made["id"] and body["name"] == "memo.pdf" and body["method"] == "text", body
+    assert isinstance(body["pages"], list) and body["pages"][0]["page"] == 1 and body["pages"][0]["text"].strip(), body
+    assert one.headers.get("cache-control") == "no-store", one.headers
+    assert client.get(f"/api/sessions/{other}/attachments/{made['id']}").status_code == 404  # another chat's file
+    assert client.get(f"{url}/999999").status_code == 404
+    assert client.get(f"{url}/abc").status_code == 400
+    assert client.get(f"/api/sessions/not-a-uuid/attachments/1").status_code == 400
+    # reads follow the app's GET rule: the Host allowlist (DNS rebinding) refuses a foreign Host
+    assert client.get(f"{url}/{made['id']}", headers={"Host": "evil.example"}).status_code == 403
+
+
+@check("o. preview: each page is kept as a re-encoded JPEG (never the original file), served per chat, and removed with it")
+def _():
+    JPEG = b"\xff\xd8\xff"
+    out = att.extract("memo.pdf", text_pdf(pages=2))
+    assert len(out["images"]) == 2 and all(b[:3] == JPEG for b in out["images"]), "one JPEG per PDF page"
+    for blob in out["images"]:
+        assert max(Image.open(io.BytesIO(blob)).size) <= att.PREVIEW_LONG_EDGE
+    OCR["on"] = True
+    try:
+        one = att.extract("photo.png", image_bytes("PNG", size=(500, 300)))
+    finally:
+        OCR["on"] = False
+    assert len(one["images"]) == 1 and one["images"][0][:3] == JPEG
+    assert att._render_previews(b"not a pdf") == [], "a render failure must not fail the attachment"
+    with mdb.get_conn() as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(attachments)")]
+    assert not any(c in cols for c in ("original", "data", "blob", "file")), cols  # the upload itself is still not stored
+
+    sid, other = new_session(), new_session()
+    url = f"/api/sessions/{sid}/attachments"
+    made = client.post(url, files={"file": ("memo.pdf", text_pdf(pages=2), "application/pdf")}, headers=ORIGIN).json()
+    body = client.get(f"{url}/{made['id']}").json()
+    assert body["images"] == [1, 2], body
+    img = client.get(f"{url}/{made['id']}/page/2")
+    assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg", (img.status_code, img.headers)
+    assert img.headers.get("cache-control") == "no-store" and img.headers.get("x-content-type-options") == "nosniff"
+    assert img.content[:3] == JPEG
+    assert client.get(f"{url}/{made['id']}/page/3").status_code == 404
+    assert client.get(f"{url}/{made['id']}/page/0").status_code == 400
+    assert client.get(f"{url}/{made['id']}/page/x").status_code == 400
+    assert client.get(f"/api/sessions/{other}/attachments/{made['id']}/page/1").status_code == 404
+    assert client.get(f"{url}/{made['id']}/page/1", headers={"Host": "evil.example"}).status_code == 403
+    # a file stored before previews existed has no images and still opens
+    old = mdb.add_attachment(sid, "old.pdf", "pdf", "text", [{"page": 1, "text": "x"}])
+    assert client.get(f"{url}/{old['id']}").json()["images"] == []
+    assert client.get(f"{url}/{old['id']}/page/1").status_code == 404
+    # images go with the file and with the chat
+    assert client.delete(f"{url}/{made['id']}", headers=ORIGIN).status_code == 200
+    with mdb.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM attachment_pages WHERE attachment_id = ?", (made["id"],)).fetchone()[0] == 0
+    again = client.post(url, files={"file": ("m2.pdf", text_pdf(), "application/pdf")}, headers=ORIGIN).json()
+    mdb.delete_session(sid)
+    with mdb.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM attachment_pages WHERE attachment_id = ?", (again["id"],)).fetchone()[0] == 0
+
+
+@check("p. storage: every saved file is listed with its size; remove and download work for one or many; bad input is refused")
+def _():
+    import zipfile
+
+    JPEG = b"\xff\xd8\xff"
+    a, b = new_session(), new_session()
+    f1 = client.post(f"/api/sessions/{a}/attachments", files={"file": ("one.pdf", text_pdf(pages=2), "application/pdf")}, headers=ORIGIN).json()
+    f2 = client.post(f"/api/sessions/{b}/attachments", files={"file": ("two.pdf", text_pdf(), "application/pdf")}, headers=ORIGIN).json()
+    listing = client.get("/api/storage")
+    assert listing.status_code == 200 and listing.headers.get("cache-control") == "no-store", listing.headers
+    data = listing.json()
+    by_id = {i["id"]: i for i in data["items"]}
+    assert f1["id"] in by_id and f2["id"] in by_id, data
+    row = by_id[f1["id"]]
+    assert row["name"] == "one.pdf" and row["session_id"] == a and row["pages"] == 2 and row["bytes"] > 1000, row
+    assert row["images"] == 2 and "chat_title" in row and row["created_at"], row
+    assert data["total_bytes"] >= row["bytes"] + by_id[f2["id"]]["bytes"] and data["count"] == len(data["items"])
+    assert client.get("/api/storage", headers={"Host": "evil.example"}).status_code == 403
+
+    # download: one zip, one folder per file, our page pictures and the extracted text, never the upload
+    r = client.get(f"/api/storage/download?ids={f1['id']},{f2['id']}")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip", (r.status_code, r.headers)
+    assert "attachment" in r.headers["content-disposition"] and r.headers.get("cache-control") == "no-store"
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    names = z.namelist()
+    assert not any(n.startswith("/") or ".." in n or "\\" in n for n in names), names
+    jpgs = [n for n in names if n.endswith(".jpg")]
+    txts = [n for n in names if n.endswith("text.txt")]
+    assert len(jpgs) == 3 and len(txts) == 2, names  # 2 + 1 pages, one text per file
+    assert z.read(jpgs[0])[:3] == JPEG and "128/82" in z.read(txts[0]).decode("utf-8")
+    assert not any(n.endswith(".pdf") for n in names), "the upload itself is not kept, so it cannot be downloaded"
+    one = client.get(f"/api/storage/download?ids={f1['id']}")
+    assert one.status_code == 200 and len(zipfile.ZipFile(io.BytesIO(one.content)).namelist()) == 3
+    for bad in ("", "ids=", "ids=abc", "ids=1,,2", "ids=-1", "ids=" + ",".join(str(i) for i in range(1, 80))):
+        assert client.get("/api/storage/download?" + bad).status_code == 400, bad
+    assert client.get("/api/storage/download?ids=987654").status_code == 404
+    old_cap = server.MAX_DOWNLOAD_BYTES
+    server.MAX_DOWNLOAD_BYTES = 100
+    try:
+        assert client.get(f"/api/storage/download?ids={f1['id']}").status_code == 413
+    finally:
+        server.MAX_DOWNLOAD_BYTES = old_cap
+
+    # remove: a write, so it needs the Origin and the app header; ids that do not exist are not counted
+    assert client.post("/api/storage/delete", json={"ids": [f1["id"]]}).status_code == 403
+    assert client.post("/api/storage/delete", json={"ids": []}, headers=ORIGIN).status_code == 400
+    assert client.post("/api/storage/delete", json={"ids": "1"}, headers=ORIGIN).status_code == 400
+    assert client.post("/api/storage/delete", json={"ids": [True]}, headers=ORIGIN).status_code == 400
+    assert client.post("/api/storage/delete", json={"ids": list(range(1, 300))}, headers=ORIGIN).status_code == 400
+    assert client.get("/api/storage").json()["count"] == data["count"], "refused deletes change nothing"
+    done = client.post("/api/storage/delete", json={"ids": [f1["id"], f2["id"], 987654]}, headers=ORIGIN)
+    assert done.status_code == 200 and done.json() == {"deleted": 2}, done.text
+    left = {i["id"] for i in client.get("/api/storage").json()["items"]}
+    assert f1["id"] not in left and f2["id"] not in left
+    with mdb.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM attachment_pages WHERE attachment_id IN (?, ?)", (f1["id"], f2["id"])).fetchone()[0] == 0
+    # the chats themselves stay
+    assert mdb.get_session(a) is not None and mdb.get_session(b) is not None
+
+
+@check("q. removing a saved file wipes its pictures and text from the database file, not just from the index")
+def _():
+    sid = new_session()
+    blob = bytes(range(256)) * 40  # recognisable, spans overflow pages
+    marker = "UNIQUE-MARKER-テキスト-7f3a9c"
+    made = mdb.add_attachment(sid, "wipe.pdf", "pdf", "text", [{"page": 1, "text": marker}], images=[b"\xff\xd8\xff" + blob])
+
+    def on_disk(needle: bytes) -> bool:
+        with mdb.get_conn() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return needle in mdb.DB_PATH.read_bytes()
+
+    assert on_disk(blob[100:164]) and on_disk(marker.encode("utf-8")), "sanity: stored bytes are in the file"
+    assert mdb.delete_attachments([made["id"]]) == 1
+    assert not on_disk(blob[100:164]), "picture bytes must not survive a removal"
+    assert not on_disk(marker.encode("utf-8")), "extracted text must not survive a removal"
+
+
+@check("r. OCR of a layout-less poster: when the markdown drops most of the words, the words are used, in reading order")
+def _():
+    from types import SimpleNamespace as W
+
+    def w(text, x, y, h=20, wd=80):
+        return W(content=text, points=[[x, y], [x + wd, y], [x + wd, y + h], [x, y + h]])
+
+    # words arrive in no order (yomitoku listed the footer first); two lines, left to right
+    words = [w("世界", 200, 105), w("こんにちは", 100, 102), w("二行目", 100, 160), w("  ", 50, 300), w("", 60, 320)]
+    assert rag._words_text(words) == "こんにちは 世界\n二行目", repr(rag._words_text(words))
+    assert rag._words_text([]) == ""
+    long = "\n".join(f"項目{i} の説明テキスト" for i in range(30))
+    many = [w(f"項目{i} の説明テキスト", 100, 40 * i) for i in range(30)]
+    assert rag._pick_ocr_text("見出し", many) == rag._words_text(many), "markdown kept 3 of 300 chars: use the words"
+    md = "# 見出し\n" + long
+    assert rag._pick_ocr_text(md, many) == md, "a normal page keeps its structured markdown"
+    assert rag._pick_ocr_text("", []) == "" and rag._pick_ocr_text("短い", []) == "短い"
+
+
+@check("s. OCR markdown becomes plain text: <br> is a line break, markdown backslash escapes are removed; text-layer text is untouched")
+def _():
+    raw = "場所:第2診察室<br>R\\-20261216\\-0042 \\(税込\\)<br/>|a|b|"
+    assert att._plain_ocr(raw) == "場所:第2診察室\nR-20261216-0042 (税込)\n|a|b|", repr(att._plain_ocr(raw))
+    assert att._plain_ocr("C:\\temp\\file") == "C:\\temp\\file", "a backslash before a plain letter stays"
+    assert att._plain_ocr("") == ""
+
+
+@check("t. files are linked to the message they were sent with: pending until sent, shown on that message, freed when the message is dropped")
+def _():
+    if True:
+        sid = mdb.create_session("t", "patient", "chat")
+        png = io.BytesIO()
+        Image.new("RGB", (40, 40), "white").save(png, "PNG")
+        a = mdb.add_attachment(sid, "a.png", "png", "ocr", [{"page": 1, "text": "x"}], images=[png.getvalue()])
+        b = mdb.add_attachment(sid, "b.pdf", "pdf", "text", [{"page": 1, "text": "y"}])
+        assert a["message_id"] is None and [p["id"] for p in mdb.list_pending_attachments(sid)] == [a["id"], b["id"]]
+        m1 = mdb.append_message(sid, "user", "")
+        assert mdb.link_attachments(sid, m1) == 2
+        assert mdb.list_pending_attachments(sid) == [], "sent files are no longer waiting"
+        mdb.append_message(sid, "assistant", "回答")
+        c = mdb.add_attachment(sid, "c.png", "png", "ocr", [{"page": 1, "text": "z"}])
+        assert [p["id"] for p in mdb.list_pending_attachments(sid)] == [c["id"]]
+        m2 = mdb.append_message(sid, "user", "次")
+        assert mdb.link_attachments(sid, m2) == 1
+        msgs = mdb.get_messages(sid)
+        users = [m for m in msgs if m["role"] == "user"]
+        assert [f["name"] for f in users[0]["attachments"]] == ["a.png", "b.pdf"], users[0]
+        assert users[0]["attachments"][0]["images"] == 1 and users[0]["attachments"][1]["images"] == 0
+        assert [f["name"] for f in users[1]["attachments"]] == ["c.png"]
+        assert [m for m in msgs if m["role"] == "assistant"][0]["attachments"] == []
+        # resending the last request frees its files so the resend takes them again
+        mdb.drop_last_turn(sid)
+        assert [p["id"] for p in mdb.list_pending_attachments(sid)] == [c["id"]]
+        assert [f["name"] for f in mdb.get_messages(sid)[0]["attachments"]] == ["a.png", "b.pdf"], "earlier message keeps its files"
+
+    # a database made before this change gets the column when it is opened
+    import sqlite3
+
+    saved = (mdb.BASE_DIR, mdb.DB_PATH)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            mdb.BASE_DIR, mdb.DB_PATH = Path(tmp), Path(tmp) / "old.db"
+            raw = sqlite3.connect(mdb.DB_PATH)
+            raw.executescript(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, affected_party TEXT NOT NULL DEFAULT 'patient',"
+                " created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+                "CREATE TABLE attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, name TEXT NOT NULL,"
+                " kind TEXT NOT NULL, method TEXT NOT NULL, pages_json TEXT NOT NULL, chars INTEGER NOT NULL,"
+                " truncated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);"
+            )
+            raw.close()
+            mdb.init_db()
+            with mdb.get_conn() as conn:
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(attachments)")}
+            assert "message_id" in cols, cols
+        finally:
+            mdb.BASE_DIR, mdb.DB_PATH = saved
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

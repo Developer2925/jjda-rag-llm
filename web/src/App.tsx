@@ -9,13 +9,21 @@ import { Library } from "./screens/Library";
 import { Settings } from "./screens/Settings";
 import { Skills } from "./screens/Skills";
 import {
+  ApiError,
+  createSession,
   deleteSession,
+  getSessionDetails,
   getStatus,
   listAgents,
   listSessions,
   listSkills,
+  searchSessions,
+  uploadAttachment,
   type Agent,
+  type MsgFile,
+  type SearchHit,
   type Session,
+  type SessionKind,
   type Skill,
   type Status,
 } from "./api";
@@ -28,6 +36,7 @@ import { applyPalette, readPalette, type PaletteId } from "./palettes";
 const THEME_KEY = "jjda.theme";
 const LANG_KEY = "jjda.lang";
 const PANEL_KEY = "jjda.panel";
+const MODE_KEY = "jjda.mode";
 const DEFAULT_MODELS = ["qwen3:8b", "qwen2.5:7b"];
 
 function readTheme(): ThemeMode {
@@ -37,6 +46,10 @@ function readTheme(): ThemeMode {
 
 function readLang(): Lang {
   return localStorage.getItem(LANG_KEY) === "ja" ? "ja" : "en";
+}
+
+function readMode(): SessionKind {
+  return localStorage.getItem(MODE_KEY) === "chat" ? "chat" : "rag";
 }
 
 export default function App() {
@@ -52,6 +65,10 @@ export default function App() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [mode, setMode] = useState<SessionKind>(readMode);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<SearchHit[] | null>(null);
+  const [searchFailed, setSearchFailed] = useState(false);
 
   const reloadStatus = useCallback(async () => {
     try {
@@ -63,11 +80,48 @@ export default function App() {
   const reloadSkills = useCallback(async () => setSkills(await listSkills().catch(() => [])), []);
   const reloadAgents = useCallback(async () => setAgents(await listAgents().catch(() => [])), []);
   const reloadSessions = useCallback(
-    async () => setSessions(await listSessions().catch(() => [])),
-    [],
+    async () => setSessions(await listSessions(mode).catch(() => [])),
+    [mode],
   );
 
-  const chat = useChat(reloadSessions);
+  const chat = useChat(reloadSessions, mode);
+
+  useEffect(() => {
+    localStorage.setItem(MODE_KEY, mode);
+  }, [mode]);
+
+  // The list follows the mode: RAG sessions in RAG mode, chat sessions in Chat mode.
+  useEffect(() => {
+    void reloadSessions();
+  }, [reloadSessions]);
+
+  // Search the current mode's sessions: 2+ characters, 200 ms after the last key.
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setResults(null);
+      setSearchFailed(false);
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      searchSessions(q, mode)
+        .then((rows) => {
+          if (!alive) return;
+          setResults(rows);
+          setSearchFailed(false);
+        })
+        .catch(() => {
+          if (!alive) return;
+          setResults([]);
+          setSearchFailed(true);
+        });
+    }, 200);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [query, mode, sessions]);
 
   useEffect(() => {
     localStorage.setItem(THEME_KEY, theme);
@@ -103,8 +157,8 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
-    void Promise.all([reloadStatus(), reloadSkills(), reloadAgents(), reloadSessions()]);
-  }, [reloadStatus, reloadSkills, reloadAgents, reloadSessions]);
+    void Promise.all([reloadStatus(), reloadSkills(), reloadAgents()]);
+  }, [reloadStatus, reloadSkills, reloadAgents]);
 
   const models = status?.models?.length ? status.models : DEFAULT_MODELS;
   const hasChat = chat.state.messages.length > 0;
@@ -138,6 +192,12 @@ export default function App() {
       openChat(wanted)
         .then((count) => {
           if (!count) throw new Error("empty");
+          // A link to a session of the other kind switches the mode so the list matches.
+          return getSessionDetails(wanted)
+            .then((d) => {
+              if (d.session.kind && d.session.kind !== mode) setMode(d.session.kind);
+            })
+            .catch(() => undefined);
         })
         .catch(() => {
           resetChat();
@@ -174,13 +234,50 @@ export default function App() {
     }
   };
 
-  const sendFromHome = (text: string, skillId: string | null, model: string) => {
-    void chat.send(text, skillId, model);
+  // Sent from Home. Files need a session to live in, so one is made first and the request goes into it.
+  // If a file cannot be read nothing is sent and the empty session is removed.
+  const sendFromHome = async (
+    text: string,
+    skillId: string | null,
+    model: string,
+    files: File[],
+    progress: (name: string) => void,
+  ): Promise<string | null> => {
+    if (files.length === 0) {
+      void chat.send(text, skillId, model);
+      return null;
+    }
+    const sent: MsgFile[] = [];
+    const made = await createSession(mode).catch(() => null);
+    if (!made) return "attach_failed";
+    for (const file of files) {
+      progress(file.name);
+      try {
+        const up = await uploadAttachment(made.id, file);
+        sent.push({ id: up.id, name: up.name, kind: up.kind, images: 1 }); // pictures are checked when the chat is read back
+      } catch (err) {
+        await deleteSession(made.id).catch(() => undefined);
+        return err instanceof ApiError ? err.message : "attach_failed";
+      }
+    }
+    chat.adopt(made.id);
+    void chat.send(text, skillId, model, false, sent);
+    return null;
+  };
+
+  const changeMode = (next: SessionKind) => {
+    if (next === mode) return;
+    setMode(next);
+    setQuery("");
+    if (view === "chat") {
+      chat.reset();
+      navigate({ view: "chat", sessionId: null });
+    }
   };
 
   const title = useMemo(() => {
     const known = sessions.find((s) => s.id === chat.state.sessionId)?.title;
-    return known ?? chat.state.messages.find((m) => m.role === "user")?.content.slice(0, 40) ?? "";
+    return known ?? chat.state.messages.find((m) => m.role === "user")?.content ?? "";
   }, [sessions, chat.state.sessionId, chat.state.messages]);
 
   const skillName = skills.find((s) => s.skill_id === chat.state.skillId)?.name ?? null;
@@ -192,6 +289,12 @@ export default function App() {
       status={status}
       sessions={sessions}
       activeSessionId={chat.state.sessionId}
+      mode={mode}
+      onMode={changeMode}
+      query={query}
+      onQuery={setQuery}
+      results={results}
+      searchFailed={searchFailed}
       onView={go}
       onNewChat={() => {
         chat.reset();
@@ -252,10 +355,10 @@ export default function App() {
               chat={chat.state}
               title={title}
               skillName={skillName}
-              onSend={(text, replace) =>
+              onSend={(text, replace, files) =>
                 replace
                   ? void chat.send(text, chat.state.skillId, chat.state.model, true)
-                  : chat.submit(text, chat.state.skillId, chat.state.model)
+                  : chat.submit(text, chat.state.skillId, chat.state.model, false, files)
               }
               onSteer={(text) => chat.submit(text, chat.state.skillId, chat.state.model, true)}
               onStop={chat.stop}
@@ -277,6 +380,7 @@ export default function App() {
               status={status}
               skills={skills}
               models={models}
+              mode={mode}
               busy={chat.state.busy}
               onSend={sendFromHome}
               onOpenLibrary={() => go("library")}

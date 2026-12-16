@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   Button,
   Chip,
@@ -20,7 +20,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
-import type { Attachment, Skill } from "../api";
+import type { Attachment, SessionKind, Skill } from "../api";
 
 /** Files attached to this chat. Given only where a chat exists to hold them. */
 export type AttachProps = {
@@ -31,6 +31,8 @@ export type AttachProps = {
   disabled?: boolean;
   onAdd: (file: File) => void;
   onRemove: (id: number) => void;
+  /** Click on a file chip: show it in the right panel. */
+  onOpen?: (id: number) => void;
 };
 
 type Props = {
@@ -55,6 +57,8 @@ type Props = {
   model?: string;
   onModel?: (name: string) => void;
   attach?: AttachProps;
+  /** Home composer only: Chat mode asks for anything, RAG mode for an incident. */
+  mode?: SessionKind;
 };
 
 export function Composer({
@@ -75,16 +79,43 @@ export function Composer({
   model,
   onModel,
   attach,
+  mode,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
-  const label = compact ? t(lang, "followUp") : t(lang, "placeholder");
+  const label = compact ? t(lang, "followUp") : t(lang, mode === "chat" ? "placeholderChat" : "placeholder");
   const queueing = Boolean(busy && onStop);
-  const canSend = value.trim().length > 0 && (!busy || queueing);
+  // Files alone may be sent when nothing is running; while a task runs only text can be queued.
+  const filesOnly = !busy && attach !== undefined && attach.items.length > 0 && attach.reading === null;
+  const canSend = (value.trim().length > 0 || filesOnly) && (!busy || queueing);
   const sendLabel = queueing ? t(lang, "queue") : t(lang, "send");
 
   // Docked variant: the buttons sit beside a one-line field. While you type or the field has
   // focus they glide down into a footer row under it, and glide back when you leave.
   const buttonsRef = useRef<HTMLDivElement>(null);
+
+  // The field grows with what is typed, up to 40% of the window, then scrolls. It also re-fits when its
+  // width changes (the docked buttons glide in and out of its row, which re-wraps the text).
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const fit = useCallback(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const max = Math.round(window.innerHeight * 0.4);
+    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
+    el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
+  }, []);
+  useLayoutEffect(fit, [value, compact, fit]);
+  useEffect(() => {
+    const el = areaRef.current?.parentElement;
+    if (!el) return;
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    window.addEventListener("resize", fit);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", fit);
+    };
+  }, [fit]);
   const [focused, setFocused] = useState(false);
   const [buttonsW, setButtonsW] = useState(0);
   const footer = Boolean(compact) && (focused || value.length > 0 || Boolean(busy));
@@ -252,14 +283,20 @@ export function Composer({
           <div className="mb-2 flex flex-wrap gap-1.5">
             {attach.items.map((a) => (
               <Chip key={a.id} variant="secondary" size="sm" className="max-w-full">
-                <FileText size={14} />
-                <Chip.Label className="max-w-[220px] truncate">
-                  {a.name}
-                  <span className="ml-1.5 text-[var(--muted)]">
-                    {fmt(t(lang, "attachMeta"), { n: a.pages })}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={fmt(t(lang, "attachOpen"), { name: a.name })}
+                  className="h-auto min-w-0 gap-1.5 p-0 font-normal"
+                  onPress={() => attach.onOpen?.(a.id)}
+                >
+                  <FileText size={14} />
+                  <span className="max-w-[220px] truncate">{a.name}</span>
+                  <span className="text-[var(--muted)]">
+                    {a.pages > 0 ? fmt(t(lang, "attachMeta"), { n: a.pages }) : ""}
                     {a.method === "ocr" ? ` · ${t(lang, "attachOcr")}` : ""}
                   </span>
-                </Chip.Label>
+                </Button>
                 <Button
                   isIconOnly
                   size="sm"
@@ -294,6 +331,7 @@ export function Composer({
             className="w-full min-w-0"
           >
             <TextArea
+              ref={areaRef}
               variant="secondary"
               className="field-bare resize-none"
               placeholder={label}

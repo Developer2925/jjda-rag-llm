@@ -1,9 +1,11 @@
 import { useState } from "react";
-import { Button, Surface } from "@heroui/react";
+import { Button, Surface, toast } from "@heroui/react";
 import { ArrowUpRight, Book, Sparkle } from "@phosphor-icons/react";
-import { Composer } from "../components/Composer";
+import { Composer, type AttachProps } from "../components/Composer";
+import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
+import { NARROW, useMedia } from "../useMedia";
 import { t, type Lang } from "../i18n";
-import type { Skill, Status } from "../api";
+import type { SessionKind, Skill, Status } from "../api";
 
 type Props = {
   lang: Lang;
@@ -11,20 +13,67 @@ type Props = {
   skills: Skill[];
   busy: boolean;
   models: string[];
-  onSend: (text: string, skillId: string | null, model: string) => void;
+  mode: SessionKind;
+  /** Files go to a new session first; resolves with an error code, or null when the request was sent. */
+  onSend: (
+    text: string,
+    skillId: string | null,
+    model: string,
+    files: File[],
+    progress: (name: string) => void,
+  ) => Promise<string | null>;
   onOpenLibrary: () => void;
 };
 
-export function Home({ lang, status, skills, busy, models, onSend, onOpenLibrary }: Props) {
+const MAX_FILES = 5;
+
+export function Home({ lang, status, skills, busy, models, mode, onSend, onOpenLibrary }: Props) {
   const [text, setText] = useState("");
   const [skillId, setSkillId] = useState("none");
   const [model, setModel] = useState(models[0] ?? "qwen3:8b");
 
-  const send = () => {
+  const [files, setFiles] = useState<File[]>([]);
+  const [preparing, setPreparing] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const narrow = useMedia(NARROW);
+
+  const send = async () => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    onSend(trimmed, skillId === "none" ? null : skillId, model);
+    if ((!trimmed && files.length === 0) || preparing !== null) return; // files alone may be sent
+    if (files.length > 0) setPreparing(files[0].name);
+    const code = await onSend(trimmed, skillId === "none" ? null : skillId, model, files, setPreparing);
+    setPreparing(null);
+    if (code) {
+      // Nothing was sent: keep the text and the files so the user can fix it and try again.
+      toast(t(lang, `attachErr_${code}` as "attachErr_fail") ?? t(lang, "attachErr_fail"), { timeout: 6000 });
+      return;
+    }
     setText("");
+    setFiles([]);
+  };
+
+  // Files wait here; the session that holds them is made when the request is sent.
+  const attach: AttachProps = {
+    items: files.map((f, i) => ({ id: i, name: f.name, kind: "pdf", method: "text", pages: 0, chars: 0, truncated: false })),
+    max: MAX_FILES,
+    reading: preparing,
+    disabled: preparing !== null,
+    onAdd: (file) => setFiles((prev) => (prev.length < MAX_FILES ? [...prev, file] : prev)),
+    onRemove: (index) => setFiles((prev) => prev.filter((_, i) => i !== index)),
+    // Not read yet, so only the file's name and size are known here.
+    onOpen: (index) => {
+      const f = files[index];
+      if (!f) return;
+      const target: PreviewTarget = { name: f.name, pendingKb: Math.max(1, Math.round(f.size / 1024)) };
+      setPreview(target);
+      if (/^image\/(png|jpeg)$/.test(f.type)) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") setPreview((cur) => (cur?.name === f.name ? { ...target, pendingImage: reader.result as string } : cur));
+        };
+        reader.readAsDataURL(f);
+      }
+    },
   };
 
   const suggestions = [
@@ -45,7 +94,7 @@ export function Home({ lang, status, skills, busy, models, onSend, onOpenLibrary
           </div>
 
           <p className="mt-4 text-center text-[15px] leading-[26px] text-[var(--muted)]">
-            {t(lang, "homeSubline")}
+            {t(lang, mode === "chat" ? "homeSublineChat" : "homeSubline")}
           </p>
 
           <div className="mt-8">
@@ -53,8 +102,10 @@ export function Home({ lang, status, skills, busy, models, onSend, onOpenLibrary
               lang={lang}
               value={text}
               onChange={setText}
-              onSend={send}
-              busy={busy}
+              onSend={() => void send()}
+              busy={busy || preparing !== null}
+              attach={attach}
+              mode={mode}
               skills={skills}
               skillId={skillId}
               onSkill={setSkillId}
@@ -79,7 +130,7 @@ export function Home({ lang, status, skills, busy, models, onSend, onOpenLibrary
             ))}
           </div>
 
-          <p className="mt-4 text-center text-[13px] text-[var(--muted)]">{t(lang, "exNote")}</p>
+          <p className="mt-4 text-center text-[13px] text-[var(--muted)]">{t(lang, mode === "chat" ? "exNoteChat" : "exNote")}</p>
 
           {status && status.count === 0 ? (
             <Surface
@@ -100,6 +151,8 @@ export function Home({ lang, status, skills, busy, models, onSend, onOpenLibrary
       <p className="px-6 pb-8 text-center text-[12px] text-[var(--muted)]">
         {t(lang, "disclaimer")}
       </p>
+
+      <AttachmentPreview lang={lang} target={preview} narrow={narrow} onClose={() => setPreview(null)} />
     </main>
   );
 }

@@ -533,6 +533,44 @@ def ensure_yomitoku_offline_stub() -> None:
                     continue
 
 
+def _words_text(words: Any) -> str:
+    """OCR words as plain text in reading order: grouped into lines by their vertical centre, each line
+    left to right. Used when yomitoku's layout step drops the words (a poster or slide is read as
+    "figures", and the markdown export skips figures)."""
+    items = []
+    for word in words or []:
+        text = str(getattr(word, "content", "") or "").strip()
+        points = getattr(word, "points", None)
+        if not text or not points:
+            continue
+        ys = [p[1] for p in points]
+        xs = [p[0] for p in points]
+        items.append((sum(ys) / len(ys), max(ys) - min(ys), min(xs), text))
+    if not items:
+        return ""
+    heights = sorted(h for _y, h, _x, _t in items)
+    tolerance = 0.6 * max(1.0, heights[len(heights) // 2])
+    items.sort(key=lambda it: it[0])
+    rows: List[List[Any]] = []
+    row_y = 0.0
+    for item in items:
+        if rows and abs(item[0] - row_y) <= tolerance:
+            rows[-1].append(item)
+            row_y = sum(i[0] for i in rows[-1]) / len(rows[-1])
+        else:
+            rows.append([item])
+            row_y = item[0]
+    return "\n".join(" ".join(i[3] for i in sorted(row, key=lambda it: it[2])) for row in rows)
+
+
+def _pick_ocr_text(markdown: str, words: Any) -> str:
+    """The structured markdown, unless it holds under half of what OCR read (then the plain words)."""
+    plain = _words_text(words)
+    if len(plain) > 2 * len(markdown) and len(plain) - len(markdown) >= 50:
+        return plain
+    return markdown
+
+
 def ocr_pdf(pdf_path: Path, out_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     """yomitoku page by page. mps first, cpu fallback. Keeps page numbers.
 
@@ -577,7 +615,11 @@ def ocr_pdf(pdf_path: Path, out_dir: Optional[Path] = None) -> List[Dict[str, An
             figure_dir=str(md_dir / "figures"),
         )
         results.append(
-            {"page": page_no, "markdown": str(markdown or ""), "device": device_used}
+            {
+                "page": page_no,
+                "markdown": _pick_ocr_text(str(markdown or ""), getattr(analyzed, "words", None)),
+                "device": device_used,
+            }
         )
     return results
 

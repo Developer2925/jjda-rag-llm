@@ -6,7 +6,8 @@ import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
-import { getSessionDetails, putSessionInstructions, type Citation, type Rules } from "../api";
+import { getAttachment, getSessionDetails, putSessionInstructions, type Citation, type MsgFile, type Rules } from "../api";
+import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
 import { InstructionsEditor } from "../components/InstructionsEditor";
 import type { ChatState } from "../useChat";
 import { Scroll } from "../components/Scroll";
@@ -21,7 +22,7 @@ type Props = {
   chat: ChatState;
   title: string;
   skillName: string | null;
-  onSend: (text: string, replaceLast?: boolean) => void;
+  onSend: (text: string, replaceLast?: boolean, files?: MsgFile[]) => void;
   onSteer: (text: string) => void;
   onStop: () => void;
   onSteerQueued: (id: string) => void;
@@ -75,6 +76,39 @@ export function Chat({
   const endRef = useRef<HTMLDivElement>(null);
   const elapsed = useElapsed(chat.startedAt);
   const files = useAttachments(chat.sessionId);
+  // Files already sent with a message are shown on it; only the ones still waiting stay in the input.
+  const sentIds = new Set(chat.messages.flatMap((m) => (m.attachments ?? []).map((a) => a.id)));
+  const waiting = files.items.filter((a) => a.message_id == null && !sentIds.has(a.id));
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const previewSeq = useRef(0);
+  // A different chat must not keep showing the old chat's file.
+  useEffect(() => {
+    previewSeq.current += 1;
+    setPreview(null);
+  }, [chat.sessionId]);
+  const openFile = async (id: number, page?: number) => {
+    const sid = chat.sessionId;
+    const item = files.items.find((a) => a.id === id) ?? chat.messages.flatMap((m) => m.attachments ?? []).find((a) => a.id === id);
+    if (!sid || !item) return;
+    const seq = ++previewSeq.current;
+    setPreview({ name: item.name, method: "method" in item ? item.method : undefined, loading: true });
+    try {
+      const full = await getAttachment(sid, id);
+      if (seq === previewSeq.current)
+        setPreview({
+          name: full.name,
+          method: full.method,
+          truncated: full.truncated,
+          pages: full.pages_text,
+          images: full.images,
+          sessionId: sid,
+          attachmentId: id,
+          page,
+        });
+    } catch {
+      if (seq === previewSeq.current) setPreview({ name: item.name, failed: true });
+    }
+  };
   const addFile = async (file: File) => {
     const code = await files.add(file);
     if (code) toast(t(lang, `attachErr_${code}` as "attachErr_fail") ?? t(lang, "attachErr_fail"), { timeout: 6000 });
@@ -87,8 +121,14 @@ export function Chat({
 
   const send = () => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    onSend(trimmed); // while a task runs the caller queues it
+    // Files go with the request only when it starts now; a queued request takes whatever waits when it runs.
+    const going = chat.busy ? [] : waiting;
+    if (!trimmed && going.length === 0) return;
+    onSend(
+      trimmed, // while a task runs the caller queues it
+      false,
+      going.map((a) => ({ id: a.id, name: a.name, kind: a.kind, images: 1 })),
+    );
     setText("");
   };
 
@@ -166,6 +206,10 @@ export function Chat({
                 isLast={index === lastUser}
                 busy={chat.busy}
                 onResend={(text) => onSend(text, true)}
+                files={m.attachments}
+                stamp={m.created_at}
+                sessionId={chat.sessionId}
+                onOpenFile={(id) => void openFile(id)}
               />
             ) : (
               <section key={index} className="group flex flex-col gap-3">
@@ -173,7 +217,12 @@ export function Chat({
                   <Sparkle size={16} className="text-[var(--accent)]" />
                   {t(lang, "assistant")}
                 </div>
-                <Answer text={m.content} typing={m.typing}>
+                <Answer
+                  text={m.content}
+                  typing={m.typing}
+                  refs={files.items.map((a) => ({ id: a.id, name: a.name }))}
+                  onOpenRef={(id, page) => void openFile(id, page)}
+                >
                   {m.citations?.length ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[12px] text-[var(--muted)]">{t(lang, "sources")}</span>
@@ -191,7 +240,12 @@ export function Chat({
                       ))}
                     </div>
                   ) : null}
-                  <AnswerActions lang={lang} text={m.content} />
+                  {m.mode_used === "general" && !m.citations?.length ? (
+                    <Chip size="sm" variant="soft">
+                      <Chip.Label>{t(lang, "notFromSources")}</Chip.Label>
+                    </Chip>
+                  ) : null}
+                  <AnswerActions lang={lang} text={m.content} stamp={m.created_at} />
                 </Answer>
               </section>
             ),
@@ -288,12 +342,13 @@ export function Chat({
             attach={
               chat.sessionId
                 ? {
-                    items: files.items,
-                    max: files.max,
+                    items: waiting,
+                    max: files.max - (files.items.length - waiting.length), // sent files still count toward the chat's limit
                     reading: files.reading,
                     disabled: chat.busy,
                     onAdd: (file) => void addFile(file),
                     onRemove: (id) => void files.remove(id),
+                    onOpen: (id) => void openFile(id),
                   }
                 : undefined
             }
@@ -316,6 +371,15 @@ export function Chat({
         </div>
       </div>
 
+      <AttachmentPreview
+        lang={lang}
+        target={preview}
+        narrow={narrow}
+        onClose={() => {
+          previewSeq.current += 1;
+          setPreview(null);
+        }}
+      />
       <SourceDrawer
         lang={lang}
         citation={active}

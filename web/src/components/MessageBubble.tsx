@@ -2,10 +2,17 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Surface, TextArea, TextField, Tooltip, toast } from "@heroui/react";
 import { ArrowClockwise, Check, Copy, PencilSimple } from "@phosphor-icons/react";
 import { t, type Lang } from "../i18n";
+import type { MsgFile } from "../api";
+import { MessageFiles } from "./MessageFiles";
+import { jst } from "../time";
 
 // Actions show on hover or keyboard focus; on touch screens (no hover) they are always visible.
 const REVEAL =
   "flex gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100";
+
+// The time shows only while the message is hovered or focused; on touch screens it is always visible.
+const REVEAL_TEXT =
+  "opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100";
 
 function Action({
   label,
@@ -51,11 +58,24 @@ function CopyAction({ lang, text }: { lang: Lang; text: string }) {
 }
 
 /** Copy for an assistant answer. */
-export function AnswerActions({ lang, text }: { lang: Lang; text: string }) {
+export function AnswerActions({ lang, text, stamp }: { lang: Lang; text: string; stamp?: string }) {
   return (
-    <div className={REVEAL}>
-      <CopyAction lang={lang} text={text} />
+    <div className="flex items-center gap-1.5">
+      <Stamp lang={lang} stamp={stamp} />
+      <div className={REVEAL}>
+        <CopyAction lang={lang} text={text} />
+      </div>
     </div>
+  );
+}
+
+/** When a message was sent or answered, in Japan time, shown under the bubble on hover. */
+function Stamp({ lang, stamp }: { lang: Lang; stamp?: string }) {
+  if (!stamp) return null;
+  return (
+    <time dateTime={stamp} className={`text-[12px] text-[var(--muted)] ${REVEAL_TEXT}`}>
+      {jst(stamp, lang)}
+    </time>
   );
 }
 
@@ -66,9 +86,14 @@ type UserProps = {
   isLast: boolean;
   busy: boolean;
   onResend: (text: string) => void;
+  /** Files sent with this request, shown above it. */
+  files?: MsgFile[];
+  sessionId?: string | null;
+  onOpenFile?: (id: number) => void;
+  stamp?: string;
 };
 
-export function UserMessage({ lang, text, isLast, busy, onResend }: UserProps) {
+export function UserMessage({ lang, text, isLast, busy, onResend, files = [], sessionId = null, onOpenFile, stamp }: UserProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(text);
   const canSend = draft.trim().length > 0 && !busy;
@@ -116,13 +141,24 @@ export function UserMessage({ lang, text, isLast, busy, onResend }: UserProps) {
 
   return (
     <div className="group flex flex-col items-end gap-1">
-      <Surface
-        variant="tertiary"
-        className="max-w-[85%] whitespace-pre-wrap rounded-[14px] px-4 py-3 text-[15px] leading-[26px]"
-      >
-        {text}
-      </Surface>
-      <div className={REVEAL}>
+      <MessageFiles
+        lang={lang}
+        sessionId={sessionId}
+        files={files}
+        onOpen={(id) => onOpenFile?.(id)}
+        bubble={!text}
+      />
+      {text ? (
+        <Surface
+          variant="tertiary"
+          className="max-w-[85%] whitespace-pre-wrap rounded-[14px] px-4 py-3 text-[15px] leading-[26px]"
+        >
+          {text}
+        </Surface>
+      ) : null}
+      {/* A message of files alone has no text to copy, edit or resend. */}
+      <div className="flex items-center gap-1.5">
+      <div className={text ? REVEAL : "hidden"}>
         <CopyAction lang={lang} text={text} />
         {isLast ? (
           <>
@@ -141,6 +177,8 @@ export function UserMessage({ lang, text, isLast, busy, onResend }: UserProps) {
             </Action>
           </>
         ) : null}
+      </div>
+      <Stamp lang={lang} stamp={stamp} />
       </div>
     </div>
   );

@@ -1,14 +1,17 @@
-"""Files attached to one chat: read to text, kept as text, never stored as files.
+"""Files attached to one chat: read to text, kept as text and page pictures, never stored as files.
 
 A PDF with a text layer is read directly. A scan or an image goes through yomitoku, and only
 when OCR is switched on (its weights are CC BY-NC-SA, see DECISION-LOG 19). The upload is
 sniffed by its bytes, not its name, size-checked, written to a private temporary folder and
-removed again; only the extracted text is kept, in the chat's own database rows.
+removed again; only the extracted text and one re-encoded JPEG per page (for the preview) are kept,
+in the chat's own database rows. The upload's own bytes are never stored or served back.
 """
 from __future__ import annotations
 
 import io
+import re
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -22,6 +25,8 @@ MAX_PAGE_POINTS = 3000  # longest page side in PDF points (A3 is 1191)
 MAX_IMAGE_PIXELS = 50_000_000  # refuse decompression bombs before decoding
 OCR_LONG_EDGE = 2600  # larger images are scaled down: OCR time grows with pixels
 MAX_ATTACH_CHARS = 200_000
+PREVIEW_LONG_EDGE = 1400  # px, longest side of a preview picture
+PREVIEW_QUALITY = 80
 
 
 class AttachmentError(ValueError):
@@ -85,6 +90,36 @@ def _check_pdf(data: bytes) -> None:
         doc.close()
 
 
+def _render_previews(pdf_bytes: bytes) -> List[bytes]:
+    """One JPEG per page, drawn by pdfium from the checked PDF. Our own pixels (no metadata, no
+    original bytes). Best effort: any failure gives [] and the preview falls back to the text."""
+    out: List[bytes] = []
+    try:
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            for i in range(len(doc)):
+                width, height = doc[i].get_size()
+                scale = min(PREVIEW_LONG_EDGE / max(width, height), 4.0)
+                image = doc[i].render(scale=scale).to_pil().convert("RGB")
+                buf = io.BytesIO()
+                image.save(buf, "JPEG", quality=PREVIEW_QUALITY, optimize=True)
+                out.append(buf.getvalue())
+        finally:
+            doc.close()
+    except Exception:  # noqa: BLE001
+        return []
+    return out
+
+
+_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_MD_ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|~<>])")
+
+
+def _plain_ocr(text: str) -> str:
+    """OCR output is markdown: show <br> as a line break and drop the backslash escapes (R\\-001 -> R-001)."""
+    return _MD_ESCAPE.sub(r"\1", _BR.sub("\n", text))
+
+
 def _clean(text: str) -> str:
     return "".join(ch for ch in text if ch in "\n\t" or ch >= " ").strip()
 
@@ -101,6 +136,7 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
     name = rag.sanitize_filename(filename)
     pdf_bytes = data if kind == "pdf" else _image_to_pdf(data)
     _check_pdf(pdf_bytes)
+    images = _render_previews(pdf_bytes)
 
     with tempfile.TemporaryDirectory(prefix="jjda-att-") as tmp:  # 0700, removed on exit
         path = Path(tmp) / "in.pdf"
@@ -125,7 +161,8 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
     total = 0
     truncated = False
     for page in pages:
-        text = _clean(str(page.get("markdown", "")))
+        raw = str(page.get("markdown", ""))
+        text = _clean(_plain_ocr(raw) if method == "ocr" else raw)
         if not text:
             continue
         if total + len(text) > MAX_ATTACH_CHARS:
@@ -137,4 +174,20 @@ def extract(filename: str, data: bytes) -> Dict[str, Any]:
             break
     if not kept:
         raise AttachmentError("no_text", 422)
-    return {"name": name, "kind": kind, "method": method, "pages": kept, "truncated": truncated}
+    return {"name": name, "kind": kind, "method": method, "pages": kept, "truncated": truncated, "images": images}
+
+
+def build_zip(files: List[Dict[str, Any]]) -> bytes:
+    """A zip of what is kept for each file: its page pictures and its extracted text.
+    `files`: [{id, name, pages: [{page, text}], images: [(page, jpeg bytes)]}]. Entry names are built
+    from the id and a character-allowlisted name, so nothing can climb out of the folder."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for f in files:
+            safe = re.sub(r"[^\w.\-]+", "_", str(f.get("name", ""))).strip("._")[:80] or "file"
+            folder = f"{int(f['id'])}_{safe}"
+            for page, blob in f.get("images", []):
+                z.writestr(f"{folder}/page-{int(page):02d}.jpg", blob, zipfile.ZIP_STORED)  # already compressed
+            text = "\n\n".join(f"--- page {p.get('page')} ---\n{p.get('text', '')}" for p in f.get("pages", []))
+            z.writestr(f"{folder}/text.txt", text.encode("utf-8"), zipfile.ZIP_DEFLATED)
+    return out.getvalue()

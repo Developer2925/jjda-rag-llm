@@ -168,6 +168,29 @@ body {
   background-color: var(--field-fill-focus);
 }
 
+/* Search field (sidebar): same rule as the fields above, no border or ring, a tinted fill that steps up. */
+.search-field__group {
+  --field-shadow: 0 0 #0000;
+  --field-border: transparent;
+  --field-border-focus: transparent;
+  --tw-ring-shadow: 0 0 #0000;
+  --tw-ring-offset-shadow: 0 0 #0000;
+  border-color: transparent;
+  box-shadow: none;
+  outline: none;
+  background-color: var(--field-fill);
+  transition: background-color 150ms ease;
+}
+.search-field__group:hover { background-color: var(--field-fill-hover); }
+.search-field__group:focus-within,
+.search-field__group[data-focus-within="true"],
+.search-field__group[data-focus-visible="true"] {
+  border-color: transparent;
+  box-shadow: none;
+  outline: none;
+  background-color: var(--field-fill-focus);
+}
+
 /* Selectors that sit inside the filled composer card: no fill of their own until hovered or focused. */
 .select__trigger.field-bare { background-color: transparent; }
 .select__trigger.field-bare:hover,
@@ -242,4 +265,9 @@ textarea::-webkit-scrollbar-thumb {
   50% {
     opacity: 0;
   }
+}
+
+/* The tick box laid over a picture thumbnail: its border must read on a white or pale picture. */
+.thumb-check .checkbox__control {
+  border-color: #4b5243;
 }

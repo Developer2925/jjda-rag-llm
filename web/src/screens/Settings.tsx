@@ -13,6 +13,7 @@ import { Desktop, Moon, Sun } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
 import { getInstructions, putInstructions, setOcr, type Rules, type Status } from "../api";
 import { InstructionsEditor } from "../components/InstructionsEditor";
+import { StoragePanel } from "../components/StoragePanel";
 import type { ThemeMode } from "../components/Sidebar";
 import { Scroll } from "../components/Scroll";
 import { SEG, SEG_ICON } from "../components/seg";
@@ -36,7 +37,7 @@ type Props = {
   onStatusChange: () => void;
 };
 
-type Section = "general" | "instructions" | "models" | "privacy" | "data" | "about";
+type Section = "general" | "instructions" | "models" | "privacy" | "storage" | "data" | "about";
 
 const loadGlobal = () => getInstructions().then(({ text, language }) => ({ text, language }));
 const saveGlobal = (rules: Rules) => putInstructions(rules).then(({ text, language }) => ({ text, language }));
@@ -96,6 +97,7 @@ export function Settings({
     ["instructions", t(lang, "setInstructions")],
     ["models", t(lang, "setModels")],
     ["privacy", t(lang, "setPrivacy")],
+    ["storage", t(lang, "setStorageTab")],
     ["data", t(lang, "setData")],
     ["about", t(lang, "setAbout")],
   ];
@@ -257,6 +259,10 @@ export function Settings({
                   <p className="py-3 text-[13px] leading-5 text-[var(--muted)]">{t(lang, "ocrForced")}</p>
                 ) : null}
               </Rows>
+            </Tabs.Panel>
+
+            <Tabs.Panel id="storage">
+              <StoragePanel lang={lang} />
             </Tabs.Panel>
 
             <Tabs.Panel id="data">

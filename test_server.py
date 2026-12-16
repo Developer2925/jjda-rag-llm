@@ -57,19 +57,41 @@ class FakeMDB:
         self.created = 0
         self.titles = []
 
-    def create_session(self, title, affected_party="patient"):
+    SEARCH_MIN_CHARS = 2
+    SEARCH_MAX_CHARS = 100
+    kinds = None
+
+    def create_session(self, title, affected_party="patient", kind="rag"):
         self.created += 1
         self.titles.append(title)
+        self.kinds = (self.kinds or []) + [kind]
         return "sess_new"
 
-    def list_sessions(self):
-        return [{"id": "sess_1", "title": "Fall", "affected_party": "patient"}]
+    list_kinds = None
+
+    def list_sessions(self, kind=None):
+        self.list_kinds = (self.list_kinds or []) + [kind]
+        return [{"id": "sess_1", "title": "Fall", "affected_party": "patient", "kind": kind or "rag"}]
+
+    session_kind = {}
+    session_title = {}
 
     def get_session(self, session_id):
-        return {"id": session_id} if session_id == "sess_1" else None
+        if session_id in ("sess_1", "sess_chat") or session_id in self.session_kind:
+            return {"id": session_id, "kind": self.session_kind.get(session_id, "rag"),
+                    "title": self.session_title.get(session_id, "x")}
+        return None
+
+    searches = None
+
+    def search_sessions(self, query, kind="rag", limit=30):
+        self.searches = (self.searches or []) + [(query, kind)]
+        return [{"id": "sess_1", "title": "Fall", "updated_at": "t", "kind": kind, "snippet": "…fall…"}]
+
+    renamed = None
 
     def rename_session(self, session_id, title):
-        return None
+        self.renamed = (self.renamed or []) + [(session_id, title)]
 
     def set_session_party(self, session_id, party):
         return None
@@ -117,11 +139,22 @@ class FakeMDB:
         }
 
     attach_docs = []
+    pending_files = []
+    linked = None
+    attach_query = None
+
+    def list_pending_attachments(self, session_id):
+        return self.pending_files
+
+    def link_attachments(self, session_id, message_id):
+        self.linked = (session_id, message_id)
+        return len(self.pending_files)
 
     def get_attachment_docs(self, session_id):
         return self.attach_docs
 
     def select_attachment_chunks(self, docs, query):
+        self.attach_query = query
         return [{"name": "f.pdf", "method": "text", "page": 1, "text": "添付の本文"}]
 
     def get_session_instructions(self, session_id):
@@ -154,7 +187,8 @@ class FakeMDB:
         self.chat_text[session_id] = text.strip()
         return self.chat_text[session_id]
 
-    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None, attachments=None):
+    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None, attachments=None, kind="rag"):
+        self.prompt_kind = kind
         self.prompt_summary = summary
         self.prompt_attachments = attachments
         self.prompt_instructions = instructions
@@ -1057,6 +1091,169 @@ def _():
         assert status["context_limit"] == 8192
         assert status["ocr_enabled"] is False, status  # off until the user switches it on in Settings
     assert getattr(server.mdb, "db_ready", False), "server must call mdb.init_db() at startup"
+
+
+@check("z1. GET /api/sessions?kind= passes the kind; a bad kind is 400; no kind lists everything")
+def _():
+    server, client = fresh_client()
+    r = client.get("/api/sessions?kind=chat")
+    assert r.status_code == 200 and r.json()["sessions"][0]["kind"] == "chat", r.text
+    assert client.get("/api/sessions?kind=admin").status_code == 400
+    client.get("/api/sessions")
+    assert server.mdb.list_kinds == ["chat", None], server.mdb.list_kinds
+
+
+@check("z2. POST /api/sessions takes kind rag or chat; a bad kind is 400 and creates nothing")
+def _():
+    server, client = fresh_client()
+    r = client.post("/api/sessions", json={"title": "t", "kind": "chat"}, headers=ORIGIN)
+    assert r.status_code == 200 and server.mdb.kinds == ["chat"], (r.text, server.mdb.kinds)
+    bad = client.post("/api/sessions", json={"title": "t", "kind": "x"}, headers=ORIGIN)
+    assert bad.status_code == 400 and server.mdb.created == 1
+    client.post("/api/sessions", json={"title": "t"}, headers=ORIGIN)
+    assert server.mdb.kinds == ["chat", "rag"], server.mdb.kinds
+
+
+@check("z3. GET /api/sessions/search: needs q and a valid kind; short q is an empty list without a DB call")
+def _():
+    server, client = fresh_client()
+    r = client.get("/api/sessions/search", params={"q": "fall", "kind": "rag"})
+    assert r.status_code == 200 and r.json()["results"][0]["snippet"], r.text
+    assert server.mdb.searches == [("fall", "rag")]
+    assert client.get("/api/sessions/search", params={"q": "f", "kind": "rag"}).json() == {"results": []}
+    assert client.get("/api/sessions/search", params={"q": "fall", "kind": "x"}).status_code == 400
+    assert client.get("/api/sessions/search", params={"kind": "rag"}).json() == {"results": []}
+    assert len(server.mdb.searches) == 1, server.mdb.searches
+    long_q = "あ" * 500
+    client.get("/api/sessions/search", params={"q": long_q, "kind": "chat"})
+    assert len(server.mdb.searches[-1][0]) <= 100, len(server.mdb.searches[-1][0])
+
+
+@check("z4. Chat mode with no sources still answers (no NO_SOURCES refusal) and says nothing is cited")
+def _():
+    server, client = fresh_client()
+    server.rag.empty = True
+    r = client.post("/api/chat", json={"text": "Translate this", "model": "qwen3:8b", "mode": "chat"}, headers=ORIGIN)
+    names = [n for n, _ in sse_events(r.text)]
+    assert "answer" in names and names[-1] == "done", names
+    assert getattr(server.mdb, "ollama_calls", 0) == 1
+    answers = [d["text"] for n, d in sse_events(r.text) if n == "answer"]
+    assert answers and server.NO_SOURCES_ANSWER not in answers[0], answers
+    assert server.mdb.kinds == ["chat"], server.mdb.kinds  # a new session is made as a chat session
+    assert server.mdb.prompt_kind == "chat", server.mdb.prompt_kind
+    flags = [d.get("general") for n, d in sse_events(r.text) if n == "answer"]
+    assert flags == [True], flags  # nothing retrieved, nothing attached: the UI labels it
+
+
+@check("z5. RAG mode with no sources still refuses (unchanged)")
+def _():
+    server, client = fresh_client()
+    server.rag.empty = True
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b", "mode": "rag"}, headers=ORIGIN)
+    answers = [d["text"] for n, d in sse_events(r.text) if n == "answer"]
+    assert answers == [server.NO_SOURCES_ANSWER], answers
+    assert getattr(server.mdb, "ollama_calls", 0) == 0
+    assert server.mdb.kinds == ["rag"], server.mdb.kinds
+
+
+@check("z6. Chat mode drops weak hits below the relevance floor and keeps strong ones")
+def _():
+    server, client = fresh_client()
+    weak = [{"id": "p", "score": 0.01, "payload": {"volume": "1", "issue": "01", "page": 1, "article_title": "x", "text": "t"}}]
+    server.rag.hybrid_search = lambda *a, **k: weak
+    r = client.post("/api/chat", json={"text": "draft", "model": "qwen3:8b", "mode": "chat"}, headers=ORIGIN)
+    cites = [d["citations"] for n, d in sse_events(r.text) if n == "citations"]
+    assert cites == [[]], cites
+    server2, client2 = fresh_client()  # FakeRAG default hit scores 0.82
+    r2 = client2.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b", "mode": "chat"}, headers=ORIGIN)
+    cites2 = [d["citations"] for n, d in sse_events(r2.text) if n == "citations"]
+    assert len(cites2[0]) == 1, cites2
+    assert [d.get("general") for n, d in sse_events(r2.text) if n == "answer"] == [False]
+    # an attachment alone also counts as a source
+    server3, client3 = fresh_client()
+    server3.rag.empty = True
+    server3.mdb.attach_docs = [{"id": 1}]
+    r3 = client3.post("/api/chat", json={"text": "x", "model": "qwen3:8b", "mode": "chat"}, headers=ORIGIN)
+    assert [d.get("general") for n, d in sse_events(r3.text) if n == "answer"] == [False]
+
+
+@check("z7. An existing session keeps its own kind: the request's mode cannot flip it")
+def _():
+    server, client = fresh_client()
+    rag_id, chat_id = "b4a2c702-7674-4b41-a4f9-79fe1fb911e4", "c5b3d813-8785-4c52-b5a0-80ef2fc022f5"
+    server.mdb.session_kind = {rag_id: "rag", chat_id: "chat"}
+    server.rag.empty = True
+    r = client.post("/api/chat", json={"text": "転倒", "session_id": rag_id, "model": "qwen3:8b", "mode": "chat"}, headers=ORIGIN)
+    answers = [d["text"] for n, d in sse_events(r.text) if n == "answer"]
+    assert answers == [server.NO_SOURCES_ANSWER], answers  # stayed RAG
+    r2 = client.post("/api/chat", json={"text": "hi", "session_id": chat_id, "model": "qwen3:8b", "mode": "rag"}, headers=ORIGIN)
+    answers2 = [d["text"] for n, d in sse_events(r2.text) if n == "answer"]
+    assert answers2 and answers2[0] != server.NO_SOURCES_ANSWER, answers2  # stayed chat
+
+
+@check("z8. An unknown mode value is 400 and nothing is stored")
+def _():
+    server, client = fresh_client()
+    r = client.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b", "mode": "admin"}, headers=ORIGIN)
+    assert r.status_code == 400, r.status_code
+    assert server.mdb.created == 0 and server.mdb.appended == []
+
+
+@check("z9. A session pre-made by the client (title 'New chat', for attachments) is titled from the first message, PII scrubbed")
+def _():
+    server, client = fresh_client()
+    sid = "d6c4e924-9896-4d63-86b1-91f0ad133606"
+    server.mdb.session_kind = {sid: "rag"}
+    server.mdb.session_title = {sid: "New chat"}
+    r = client.post("/api/chat", json={"text": "電話 090-1234-5678 転倒", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert r.status_code == 200
+    assert server.mdb.renamed == [(sid, "電話 [phone] 転倒")], server.mdb.renamed
+    # a session that already has a real title is left alone
+    server2, client2 = fresh_client()
+    server2.mdb.session_kind = {sid: "rag"}
+    server2.mdb.session_title = {sid: "Waiting-room fall"}
+    client2.post("/api/chat", json={"text": "転倒", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert server2.mdb.renamed is None, server2.mdb.renamed
+
+
+@check("z10. A long first message becomes the full title (up to 80 chars, whole words, ellipsis beyond); CSS clips it")
+def _():
+    server, client = fresh_client()
+    text = "List the technologies and the learning topics mentioned in the attached poster please"
+    client.post("/api/chat", json={"text": text, "model": "qwen3:8b"}, headers=ORIGIN)
+    assert server.mdb.titles == [text[:80].rsplit(" ", 1)[0] + "…"] or server.mdb.titles == [text], server.mdb.titles
+    assert server.mdb.titles[0].startswith("List the technologies and the learning topics mentioned"), server.mdb.titles
+    short = "Waiting-room fall of a patient near the door"
+    server2, client2 = fresh_client()
+    client2.post("/api/chat", json={"text": short, "model": "qwen3:8b"}, headers=ORIGIN)
+    assert server2.mdb.titles == [short], server2.mdb.titles
+
+
+@check("z11. A request may have no text when files are waiting in the chat: it is stored empty, linked to the files, titled from the first file")
+def _():
+    server, client = fresh_client()
+    sid = "d6c4e924-9896-4d63-86b1-91f0ad133606"
+    server.mdb.session_kind = {sid: "chat"}
+    server.mdb.session_title = {sid: "New chat"}
+    # nothing waiting: still refused
+    r = client.post("/api/chat", json={"text": "  ", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert r.status_code == 400 and r.json()["error"] == "empty_text", r.text
+    r = client.post("/api/chat", json={"text": "", "model": "qwen3:8b"}, headers=ORIGIN)
+    assert r.status_code == 400, "no chat yet means no files waiting"
+    server.mdb.pending_files = [{"id": 7, "name": "scan.png"}, {"id": 8, "name": "b.pdf"}]
+    server.mdb.attach_docs = [{"name": "scan.png", "method": "ocr", "pages": [{"page": 1, "text": "本文"}]}]
+    r = client.post("/api/chat", json={"text": "", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert r.status_code == 200, r.text
+    assert (sid, "user", "") in server.mdb.appended, server.mdb.appended
+    assert server.mdb.linked == (sid, "msg_1"), server.mdb.linked
+    assert server.mdb.renamed == [(sid, "scan.png")], server.mdb.renamed
+    assert server.mdb.attach_query and server.mdb.attach_query.strip(), "the files are searched with a default request"
+    # with text, the files are linked to that message too
+    server2, client2 = fresh_client()
+    server2.mdb.session_kind = {sid: "chat"}
+    server2.mdb.pending_files = [{"id": 7, "name": "scan.png"}]
+    client2.post("/api/chat", json={"text": "要約して", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert server2.mdb.linked == (sid, "msg_1")
 
 
 def main():

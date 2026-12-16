@@ -40,7 +40,9 @@ export type Citation = {
   score?: number | null;
 };
 
-export type Session = { id: string; title: string; affected_party: string; updated_at?: string };
+export type SessionKind = "rag" | "chat";
+export type Session = { id: string; title: string; affected_party: string; updated_at?: string; kind?: SessionKind };
+export type SearchHit = { id: string; title: string; updated_at?: string; kind: SessionKind; snippet: string };
 export type TurnMetrics = {
   total_ms: number | null;
   retrieval_ms: number | null;
@@ -126,6 +128,9 @@ export type Message = {
   mode_used?: string | null;
   model_used?: string | null;
   citations?: Citation[];
+  created_at?: string;
+  /** Files sent with a request (user messages only). */
+  attachments?: MsgFile[];
   /** Set on an answer that just arrived: the thread types it out once. Never stored. */
   typing?: boolean;
 };
@@ -184,8 +189,15 @@ export const listSkills = async () =>
   (await request<{ items: Skill[] }>("GET", "/api/skills")).items ?? [];
 export const listAgents = async () =>
   (await request<{ items: Agent[] }>("GET", "/api/agents")).items ?? [];
-export const listSessions = async () =>
-  (await request<{ sessions: Session[] }>("GET", "/api/sessions")).sessions ?? [];
+export const listSessions = async (kind?: SessionKind) =>
+  (await request<{ sessions: Session[] }>("GET", kind ? `/api/sessions?kind=${kind}` : "/api/sessions")).sessions ?? [];
+export const searchSessions = async (q: string, kind: SessionKind) =>
+  (
+    await request<{ results: SearchHit[] }>(
+      "GET",
+      `/api/sessions/search?kind=${kind}&q=${encodeURIComponent(q)}`,
+    )
+  ).results ?? [];
 export const getMessages = async (id: string) =>
   (await request<{ messages: Message[] }>("GET", `/api/sessions/${id}/messages`)).messages ?? [];
 export const getSessionDetails = (id: string) =>
@@ -193,6 +205,8 @@ export const getSessionDetails = (id: string) =>
 export type ExportFormat = "md" | "json";
 export const exportUrl = (id: string, format: ExportFormat) =>
   `/api/sessions/${id}/export?format=${format}`;
+export const createSession = (kind: SessionKind) =>
+  request<{ id: string }>("POST", "/api/sessions", { title: "New chat", kind });
 export const deleteSession = (id: string) => request<{ ok: boolean }>("DELETE", `/api/sessions/${id}`);
 export const getLibrary = () =>
   request<{ volumes: Volume[]; chunks: number }>("GET", "/api/library");
@@ -248,6 +262,8 @@ export type ChatPayload = {
   skill_id?: string | null;
   agent_id?: string | null;
   session_id?: string | null;
+  /** Kind of a new session; an existing session keeps its own. */
+  mode?: SessionKind;
   /** Replace the latest request and its answer (edit or resend). */
   replace_last?: boolean;
   /** Names this run so a Stop cannot hit the run that follows it. */
@@ -286,9 +302,41 @@ export type Attachment = {
   pages: number;
   chars: number;
   truncated: boolean;
+  /** The user message it was sent with; null while it waits in the input. */
+  message_id?: number | null;
 };
+/** A file shown on the message it was sent with. */
+export type MsgFile = { id: number; name: string; kind: "pdf" | "png" | "jpeg"; images: number };
 export const listAttachments = (id: string) =>
   request<{ attachments: Attachment[]; max: number }>("GET", `/api/sessions/${id}/attachments`);
+export type AttachmentText = Attachment & { pages_text: { page: number; text: string }[]; images: number[] };
+/** URL of the preview picture (JPEG) of one page. Served by this app only (CSP img-src 'self'). */
+export const attachmentPageUrl = (id: string, attachmentId: number, page: number) =>
+  `/api/sessions/${id}/attachments/${attachmentId}/page/${page}`;
+/** The text the model sees for one attached file (originals are never stored). */
+export async function getAttachment(id: string, attachmentId: number): Promise<AttachmentText> {
+  const r = await request<Attachment & { pages: { page: number; text: string }[]; images?: number[] }>(
+    "GET",
+    `/api/sessions/${id}/attachments/${attachmentId}`,
+  );
+  const { pages, ...rest } = r;
+  return { ...rest, pages: Array.isArray(pages) ? pages.length : 0, pages_text: Array.isArray(pages) ? pages : [], images: Array.isArray(r.images) ? r.images : [] };
+}
+export type StorageItem = Attachment & {
+  session_id: string;
+  chat_title: string;
+  chat_kind: SessionKind;
+  created_at: string;
+  images: number;
+  bytes: number;
+};
+export const getStorage = () =>
+  request<{ items: StorageItem[]; count: number; total_bytes: number }>("GET", "/api/storage");
+export const deleteStorage = (ids: number[]) => request<{ deleted: number }>("POST", "/api/storage/delete", { ids });
+/** A zip of the page pictures and extracted text of these files (the upload itself is not kept). */
+export const storageDownloadUrl = (ids: number[]) => `/api/storage/download?ids=${ids.join(",")}`;
+export const STORAGE_DOWNLOAD_MAX = 50;
+export const STORAGE_DELETE_BATCH = 200;
 export const deleteAttachment = (id: string, attachmentId: number) =>
   request<{ deleted: boolean }>("DELETE", `/api/sessions/${id}/attachments/${attachmentId}`);
 /** Read one file to text on this Mac and attach it to the chat. Slow for scans (OCR). */

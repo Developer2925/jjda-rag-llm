@@ -9,6 +9,8 @@ import {
   type Citation,
   type CompactResult,
   type Message,
+  type SessionKind,
+  type MsgFile,
 } from "./api";
 
 export type ChatError = "offline" | "busy" | "too_long" | "fail";
@@ -87,8 +89,10 @@ function modelFromMessages(messages: Message[]): string {
   return [...messages].reverse().find((m) => m.model_used)?.model_used ?? EMPTY.model;
 }
 
-export function useChat(onSessionsChanged: () => void) {
+export function useChat(onSessionsChanged: () => void, mode: SessionKind = "rag") {
   const [state, setState] = useState<ChatState>(EMPTY);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const sessionRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   const queueRef = useRef<QueueItem[]>([]);
@@ -157,11 +161,36 @@ export function useChat(onSessionsChanged: () => void) {
   };
 
   /** End of any run: free the busy flag, refresh the ring, auto-compact if due, then run the queue. */
+  /** Take the files of each request from the server, which is what a reload would show. */
+  const syncFiles = useCallback(async () => {
+    const id = sessionRef.current;
+    if (!id) return;
+    const server = await getMessages(id).catch(() => null);
+    if (!server) return;
+    const files = server.filter((m) => m.role === "user").map((m) => m.attachments ?? []);
+    const same = (a: MsgFile[], b: MsgFile[]) =>
+      a.length === b.length && a.every((f, i) => f.id === b[i].id && f.images === b[i].images);
+    setState((prev) => {
+      if (prev.messages.filter((m) => m.role === "user").length !== files.length) return prev;
+      let i = 0;
+      let changed = false;
+      const messages = prev.messages.map((m) => {
+        if (m.role !== "user") return m;
+        const mine = files[i++];
+        if (same(mine, m.attachments ?? [])) return m;
+        changed = true;
+        return { ...m, attachments: mine };
+      });
+      return changed ? { ...prev, messages } : prev;
+    });
+  }, []);
+
   const settle = useCallback(
     (outcome: "ok" | "stopped" | "error", canAuto = true) => {
       busyRef.current = false;
       patch({ busy: false, stage: null, startedAt: null, stopping: false });
       onSessionsChanged();
+      void syncFiles();
       // A failed run pauses the queue so one error does not fire the rest blindly.
       if (outcome === "error") setPaused(true);
       void (async () => {
@@ -182,7 +211,7 @@ export function useChat(onSessionsChanged: () => void) {
         drain(outcome);
       })();
     },
-    [onSessionsChanged, refreshContext],
+    [onSessionsChanged, refreshContext, syncFiles],
   );
 
   const send = useCallback(
@@ -191,6 +220,7 @@ export function useChat(onSessionsChanged: () => void) {
       skillId: string | null,
       model: string,
       replaceLast = false,
+      files?: MsgFile[],
     ) => {
       if (busyRef.current) return;
       busyRef.current = true;
@@ -208,9 +238,11 @@ export function useChat(onSessionsChanged: () => void) {
           replaceLast && lastUser >= 0
             ? prev.messages.slice(0, lastUser)
             : prev.messages;
+        // A resend keeps the files of the request it replaces (the server hands them back to it).
+        const sent = files ?? (replaceLast && lastUser >= 0 ? prev.messages[lastUser].attachments : undefined);
         return {
           ...prev,
-          messages: [...kept, { role: "user", content: text }],
+          messages: [...kept, { role: "user", content: text, attachments: sent ?? [], created_at: new Date().toISOString() }],
           busy: true,
           stage: "retrieving",
           startedAt: Date.now(),
@@ -228,6 +260,7 @@ export function useChat(onSessionsChanged: () => void) {
             model,
             skill_id: skillId,
             session_id: sessionRef.current,
+            mode: sessionRef.current ? undefined : modeRef.current,
             replace_last: replaceLast || undefined,
             run_id: runId,
           },
@@ -244,6 +277,8 @@ export function useChat(onSessionsChanged: () => void) {
                     role: "assistant",
                     content: String(data.text ?? ""),
                     citations,
+                    mode_used: data.general === true && !skillId ? "general" : undefined,
+                    created_at: new Date().toISOString(),
                     typing: true,
                   },
                 ],
@@ -325,9 +360,9 @@ export function useChat(onSessionsChanged: () => void) {
 
   /** Send now when idle. While a task runs, queue it, or with `steer` stop the task and run this next. */
   const submit = useCallback(
-    (text: string, skillId: string | null, model: string, steer = false) => {
+    (text: string, skillId: string | null, model: string, steer = false, files?: MsgFile[]) => {
       if (!busyRef.current) {
-        void send(text, skillId, model);
+        void send(text, skillId, model, false, files);
         return;
       }
       nextId.current += 1;
@@ -414,6 +449,11 @@ export function useChat(onSessionsChanged: () => void) {
     setState((prev) => ({ ...prev, model }));
   }, []);
 
+  /** Use a session made ahead of the first message (it already holds the attachments). */
+  const adopt = useCallback((id: string) => {
+    sessionRef.current = id;
+  }, []);
+
   const reset = useCallback(() => {
     queueRef.current = [];
     pausedRef.current = false;
@@ -434,6 +474,7 @@ export function useChat(onSessionsChanged: () => void) {
     unqueue,
     resume,
     open,
+    adopt,
     reset,
   };
 }

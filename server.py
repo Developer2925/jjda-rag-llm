@@ -226,8 +226,11 @@ async def api_status(request: Request):
 # ---------------------------------------------------------------------------
 async def sessions_collection(request: Request):
     if request.method == "GET":
+        kind = request.query_params.get("kind")
+        if kind is not None and kind not in SESSION_KINDS:
+            return _bad("bad_kind")
         try:
-            rows = await run_in_threadpool(mdb.list_sessions)
+            rows = await run_in_threadpool(mdb.list_sessions, kind)
         except Exception:  # noqa: BLE001
             LOG.exception("list_sessions failed")
             return _bad("sessions_unavailable", 500)
@@ -240,12 +243,31 @@ async def sessions_collection(request: Request):
     party = data.get("affected_party") or "patient"
     if party not in ("patient", "visitor", "staff", "all"):
         return _bad("bad_party")
+    kind = data.get("kind", "rag")
+    if kind not in SESSION_KINDS:
+        return _bad("bad_kind")
     try:
-        session_id = await run_in_threadpool(mdb.create_session, title, party)
+        session_id = await run_in_threadpool(mdb.create_session, title, party, kind)
     except Exception:  # noqa: BLE001
         LOG.exception("create_session failed")
         return _bad("session_create_failed", 500)
     return JSONResponse({"id": session_id})
+
+
+async def sessions_search(request: Request):
+    """Search titles and message text of one kind's sessions. Local SQLite; GET, no side effects."""
+    kind = request.query_params.get("kind", "rag")
+    if kind not in SESSION_KINDS:
+        return _bad("bad_kind")
+    q = (request.query_params.get("q") or "").strip()[:mdb.SEARCH_MAX_CHARS]
+    if len(q) < mdb.SEARCH_MIN_CHARS:
+        return JSONResponse({"results": []})
+    try:
+        rows = await run_in_threadpool(mdb.search_sessions, q, kind)
+    except Exception:  # noqa: BLE001
+        LOG.exception("search_sessions failed")
+        return _bad("search_failed", 500)
+    return JSONResponse({"results": rows})
 
 
 async def session_item(request: Request):
@@ -455,7 +477,7 @@ async def attachments_collection(request: Request):
     try:
         summary = await run_in_threadpool(
             mdb.add_attachment, session_id, result["name"], result["kind"], result["method"],
-            result["pages"], result["truncated"],
+            result["pages"], result["truncated"], result.get("images"),
         )
     except mdb.AttachmentLimit:
         return _bad("too_many", 409)
@@ -465,14 +487,95 @@ async def attachments_collection(request: Request):
 
 
 async def attachment_item(request: Request):
-    """Remove one attached file from a chat."""
+    """Read (GET: the extracted text, for the preview) or remove (DELETE) one attached file of a chat."""
     session_id = request.path_params["session_id"]
     raw = request.path_params["attachment_id"]
     if not _valid_session_id(session_id) or not raw.isdigit() or len(raw) > 9:
         return _bad("bad_id")
+    if request.method == "GET":
+        found = await run_in_threadpool(mdb.get_attachment, session_id, int(raw))
+        if found is None:
+            return _bad("not_found", 404)
+        return JSONResponse(found, headers={"Cache-Control": "no-store"})  # patient text: never cached
     if not await run_in_threadpool(mdb.delete_attachment, session_id, int(raw)):
         return _bad("not_found", 404)
     return JSONResponse({"deleted": True})
+
+
+async def attachment_page(request: Request):
+    """The preview picture (JPEG) of one page of an attached file."""
+    session_id = request.path_params["session_id"]
+    raw_id = request.path_params["attachment_id"]
+    raw_page = request.path_params["page"]
+    if (
+        not _valid_session_id(session_id)
+        or not raw_id.isdigit() or len(raw_id) > 9
+        or not raw_page.isdigit() or len(raw_page) > 3 or int(raw_page) < 1
+    ):
+        return _bad("bad_id")
+    data = await run_in_threadpool(mdb.get_attachment_image, session_id, int(raw_id), int(raw_page))
+    if data is None:
+        return _bad("not_found", 404)
+    # Our own re-encoded pixels, always a JPEG; patient text can be on it, so never cached.
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+MAX_STORAGE_IDS = 200  # one remove request
+MAX_DOWNLOAD_IDS = 50
+MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+
+
+async def storage_list(request: Request):
+    """Settings > Storage: every attached file kept in any chat, and how much space it takes."""
+    items = await run_in_threadpool(mdb.list_storage)
+    return JSONResponse(
+        {"items": items, "count": len(items), "total_bytes": sum(i["bytes"] for i in items)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _ids_ok(values: Any, limit: int) -> Optional[List[int]]:
+    """A non-empty list of at most `limit` distinct positive ints (a bool is not an int here), else None."""
+    if not isinstance(values, list) or not 1 <= len(values) <= limit:
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) and 0 < v < 2**31 for v in values):
+        return None
+    return sorted(set(values))
+
+
+async def storage_delete(request: Request):
+    """Remove one or many saved attachments by id (a write: Origin and X-JJDA are checked before this)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return _bad("bad_json")
+    ids = _ids_ok(body.get("ids") if isinstance(body, dict) else None, MAX_STORAGE_IDS)
+    if ids is None:
+        return _bad("bad_ids")
+    return JSONResponse({"deleted": await run_in_threadpool(mdb.delete_attachments, ids)})
+
+
+async def storage_download(request: Request):
+    """One zip of the chosen files: page pictures and extracted text. The upload itself is not kept."""
+    raw = request.query_params.get("ids", "")
+    parts = raw.split(",") if raw else []
+    if not parts or not all(p.isdigit() and 0 < len(p) <= 9 and int(p) > 0 for p in parts):
+        return _bad("bad_ids")
+    ids = _ids_ok([int(p) for p in parts], MAX_DOWNLOAD_IDS)
+    if ids is None:
+        return _bad("bad_ids")
+    found, size = await run_in_threadpool(mdb.storage_size, ids)
+    if found == 0:
+        return _bad("not_found", 404)
+    if size > MAX_DOWNLOAD_BYTES:
+        return _bad("too_large", 413)
+    files = await run_in_threadpool(mdb.get_storage_files, ids)
+    data = await run_in_threadpool(att.build_zip, files)
+    return Response(
+        data,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="jjda-attachments.zip"', "Cache-Control": "no-store"},
+    )
 
 
 EXPORT_FORMATS = {
@@ -539,11 +642,35 @@ def _citations_from_hits(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+SESSION_KINDS = ("rag", "chat")
+DEFAULT_TITLE = "New chat"
+TITLE_MAX = 80
+# What the model is asked when a message is only attached files (the message itself is stored empty).
+ATTACH_ONLY_PROMPT = "添付ファイルの内容を確認し、要点を簡潔にまとめてください。 Summarise the attached file(s) briefly."
+
+
+def _auto_title(clean: str) -> str:
+    """Title from the first message: the whole text up to TITLE_MAX; longer ends at a word with an ellipsis.
+    The UI clips it to the available width (CSS), so nothing is cut short here at a fixed small length."""
+    line = " ".join(clean.split())
+    if len(line) <= TITLE_MAX:
+        return line
+    cut = line[:TITLE_MAX]
+    if " " in cut and line[TITLE_MAX] != " ":
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip() + "…"
+# Chat mode: a retrieved passage is shown to the model and cited only when its rerank score
+# (0..1) reaches this. Untuned starting value; see DECISION-LOG entry 22.
+CHAT_MIN_SCORE = 0.2
+
 NO_SOURCES_ANSWER = (
     "該当するJJDA資料が見つかりませんでした。\n\n"
     "資料に根拠がないため、回答は生成していません。"
     "ライブラリにPDFを追加するか、質問の言葉を変えて再度お試しください。"
 )
+
+
+CHAT_FALLBACK_ANSWER = "モデルに接続できず、回答を生成できませんでした。Ollamaが起動しているか確認して、もう一度お試しください。"
 
 
 def _fallback_answer(hits: List[Dict[str, Any]]) -> str:
@@ -623,13 +750,28 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
     agent = await run_in_threadpool(studio.load_agent, agent_id) if agent_id else None
 
     clean = await run_in_threadpool(mdb.scrub_pii, text)
-    if not session_id:
-        session_id = await run_in_threadpool(mdb.create_session, clean[:40] or "New chat", "patient")
+    first_file = ""
+    if session_id and not clean:  # a message of files only: the chat is titled from the first file
+        waiting = await run_in_threadpool(mdb.list_pending_attachments, session_id)
+        first_file = str(waiting[0]["name"]) if waiting else ""
+    if session_id:
+        # An existing session keeps its own kind; the request's mode cannot flip it.
+        stored = await run_in_threadpool(mdb.get_session, session_id)
+        kind = (stored or {}).get("kind") or "rag"
+        if stored and stored.get("title") == DEFAULT_TITLE:
+            # Made ahead of the first message (to hold attachments): title it now, scrubbed like any new chat.
+            await run_in_threadpool(mdb.rename_session, session_id, _auto_title(clean) or first_file or DEFAULT_TITLE)
+    else:
+        kind = data.get("mode") or "rag"
+        session_id = await run_in_threadpool(mdb.create_session, _auto_title(clean) or "New chat", "patient", kind)
+    chat_kind = kind == "chat"
     if replace_last and data.get("session_id"):
         # Edit or resend of the latest request: the old request and its answer go first.
         await run_in_threadpool(mdb.drop_last_turn, session_id)
-    await run_in_threadpool(mdb.append_message, session_id, "user", clean)
+    message_id = await run_in_threadpool(mdb.append_message, session_id, "user", clean)
+    await run_in_threadpool(mdb.link_attachments, session_id, message_id)  # the waiting files belong to this message
     history = await run_in_threadpool(mdb.get_messages, session_id)
+    history = [dict(m, content=ATTACH_ONLY_PROMPT) if m.get("role") == "user" and not m.get("content") else m for m in history]
     user_turns = len([m for m in history if m.get("role") == "user"])
 
     if token.cancelled:  # stopped while the request was being stored
@@ -639,7 +781,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
 
     instructions = await run_in_threadpool(mdb.get_instructions, session_id)
     docs = await run_in_threadpool(mdb.get_attachment_docs, session_id)
-    attach_chunks = mdb.select_attachment_chunks(docs, clean) if docs else []
+    attach_chunks = mdb.select_attachment_chunks(docs, clean or ATTACH_ONLY_PROMPT) if docs else []
 
     mode_used = "chat"
     citations: List[Dict[str, Any]] = []
@@ -684,7 +826,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         yield _sse("citations", {"citations": citations})
         yield _sse("answer", {"text": answer})
     else:
-        mode_used = f"skill:{skill['skill_id']}" if skill else "chat"
+        mode_used = f"skill:{skill['skill_id']}" if skill else ("general" if chat_kind else "chat")
         yield _sse("status", {"stage": "retrieving"})
         first_user = next((m["content"] for m in history if m.get("role") == "user"), "")
         latest_user = next(
@@ -709,6 +851,9 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             LOG.exception("retrieval failed")
             hits = []
         retrieval_s = time.perf_counter() - retrieval_started
+        if chat_kind:
+            # Retrieval on demand: only passages that really match the question reach the model.
+            hits = [h for h in hits if float(h.get("score") or 0.0) >= CHAT_MIN_SCORE]
         if token.cancelled:
             yield _sse("stopped", {})
             yield _sse("done", {"session_id": session_id})
@@ -716,7 +861,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         citations = _citations_from_hits(hits)
         yield _sse("citations", {"citations": citations})
 
-        if not hits and not attach_chunks:
+        if not hits and not attach_chunks and not chat_kind:
             # Nothing to ground on: a local model would invent guidance and references.
             yield _sse("answer", {"text": NO_SOURCES_ANSWER})
             await run_in_threadpool(
@@ -736,11 +881,15 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             prompt = await run_in_threadpool(
                 mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1,
                 summary=summary, instructions=instructions, attachments=attach_chunks,
+                kind=kind,
             )
             answer = await run_in_threadpool(
                 mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
             )
-            notice = await run_in_threadpool(mdb.grounding_notice, answer, list(hits) + attach_chunks)
+            if chat_kind and not hits and not attach_chunks:
+                notice = ""  # nothing was retrieved, so there is nothing to check the answer against
+            else:
+                notice = await run_in_threadpool(mdb.grounding_notice, answer, list(hits) + attach_chunks)
             ungrounded = bool(notice)
             answer += notice
         except mdb.RunCancelled:
@@ -749,7 +898,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             return
         except mdb.OllamaError:
             LOG.exception("ollama failed")
-            answer = _fallback_answer(hits)
+            answer = _fallback_answer(hits) if (hits or not chat_kind) else CHAT_FALLBACK_ANSWER
             outcome = "fallback"
             yield _sse("error", {"code": "model_unavailable"})
         except Exception:  # noqa: BLE001
@@ -758,11 +907,15 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
                 yield _sse("done", {"session_id": session_id})
                 return
             LOG.exception("generation failed")
-            answer = _fallback_answer(hits)
+            answer = _fallback_answer(hits) if (hits or not chat_kind) else CHAT_FALLBACK_ANSWER
             outcome = "fallback"
             yield _sse("error", {"code": "generation_failed"})
         generation_s = time.perf_counter() - generation_started
-        yield _sse("answer", {"text": answer})
+        # Chat mode with no passage and no attachment behind the answer: the UI says so.
+        general = chat_kind and not hits and not attach_chunks
+        if chat_kind and not skill:
+            mode_used = "general" if general else "chat"
+        yield _sse("answer", {"text": answer, "general": bool(general)})
 
     await run_in_threadpool(
         mdb.append_message,
@@ -808,8 +961,12 @@ async def api_chat(request: Request):
     if data is None:
         return _bad("bad_json")
     if not str(data.get("text") or "").strip():
-        return _bad("empty_text")
-    if len(str(data["text"])) > MAX_CHAT_CHARS:
+        # Only files may stand without text: a request with nothing in it is still refused.
+        sid = data.get("session_id")
+        waiting = await run_in_threadpool(mdb.list_pending_attachments, sid) if _valid_session_id(sid) else []
+        if not waiting:
+            return _bad("empty_text")
+    if len(str(data.get("text") or "")) > MAX_CHAT_CHARS:
         return _bad("too_long")
     if data.get("skill_id") and not _valid_id(data["skill_id"]):
         return _bad("bad_id")
@@ -817,6 +974,8 @@ async def api_chat(request: Request):
         return _bad("bad_id")
     if data.get("session_id") and not _valid_session_id(data["session_id"]):
         return _bad("bad_id")
+    if data.get("mode") is not None and data["mode"] not in SESSION_KINDS:
+        return _bad("bad_mode")
     if not HEAVY_LOCK.acquire(blocking=False):
         return _bad("busy", 409)
 
@@ -1028,13 +1187,18 @@ async def api_upload(request: Request):
 routes = [
     Route("/api/status", api_status, methods=["GET"]),
     Route("/api/sessions", sessions_collection, methods=["GET", "POST"]),
+    Route("/api/sessions/search", sessions_search, methods=["GET"]),
     Route("/api/sessions/{session_id}", session_item, methods=["PATCH", "DELETE"]),
     Route("/api/sessions/{session_id}/messages", session_messages, methods=["GET"]),
     Route("/api/sessions/{session_id}/details", session_details, methods=["GET"]),
     Route("/api/sessions/{session_id}/compact", session_compact, methods=["POST"]),
     Route("/api/sessions/{session_id}/instructions", session_instructions, methods=["GET", "PUT"]),
     Route("/api/sessions/{session_id}/attachments", attachments_collection, methods=["GET", "POST"]),
-    Route("/api/sessions/{session_id}/attachments/{attachment_id}", attachment_item, methods=["DELETE"]),
+    Route("/api/sessions/{session_id}/attachments/{attachment_id}", attachment_item, methods=["GET", "DELETE"]),
+    Route("/api/sessions/{session_id}/attachments/{attachment_id}/page/{page}", attachment_page, methods=["GET"]),
+    Route("/api/storage", storage_list, methods=["GET"]),
+    Route("/api/storage/delete", storage_delete, methods=["POST"]),
+    Route("/api/storage/download", storage_download, methods=["GET"]),
     Route("/api/instructions", instructions_global, methods=["GET", "PUT"]),
     Route("/api/settings/ocr", settings_ocr, methods=["PUT"]),
     Route("/api/sessions/{session_id}/export", session_export, methods=["GET"]),
