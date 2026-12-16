@@ -190,6 +190,16 @@ Ollama が止まっていると、モデルの選択肢が空になり、回答�
   `BAAI/bge-m3` と `BAAI/bge-reranker-v2-m3` は MIT ですが、配布条件は各自で確認してください。
 - 本アプリは**診断ではありません**。
 
+### カラーパレットを自分で追加する
+
+1. `web/src/palettes/_template.css` を `web/src/palettes/<id>.css` にコピーします（id は半角の a-z、0-9、- で24文字まで。`clay` は不可）。
+2. ファイル内の `YOUR-ID` をすべて同じ id に置き換え、色を変えます。ライト用とダーク用の2ブロックに、27個のトークンがすべて必要です。値は `#rrggbb` の形式だけです。
+3. 先頭の `/* @palette en="Name" ja="名前" */` で選択肢の表示名を決められます（省略すると id が表示名になります）。
+4. `cd web && npm run build` を実行してからブラウザを再読み込みします。設定の「カラーパレット」に自動で並びます。コードの編集は不要です。
+5. `npm run check:palettes` で全ファイルを検査できます。文字が読みにくい組み合わせは警告として表示されます。
+
+形式やトークン名が違うときは、設定の「AIでパレットを修正」にCSS（または `--token: #hex;` の行だけ）を貼り付けます。ローカルのOllamaが直し、結果は同じ検査を通ったものだけが「有効」と表示されます（最大3回）。プレビューで試し、問題なければコピーして `<id>.css` として保存します。AIの応答はそのままでは使われず、データはこのコンピューターの外に出ません。サーバーを再起動するまでこの機能は使えません。
+
 ---
 
 ## 7. テスト
@@ -206,6 +216,7 @@ cd ~/Desktop/jjda-rag
 cd web && npx tsc --noEmit
 node --experimental-strip-types checks/tokenize.check.ts
 node --experimental-strip-types checks/client.check.ts
+npm run check:palettes
 ```
 
 テストは偽のモデル・偽のDBを使うものが多く、実際の Ollama が無くても動きます。実機での確認結果は `DECISION-LOG.md` にあります。

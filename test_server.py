@@ -1462,6 +1462,58 @@ def _():
     assert asyncio.run(go()) == []
 
 
+@check("z22. POST /api/palette/repair: Origin needed; input validated; asks the model once with the errors; returns only CSS")
+def _():
+    server, client = fresh_client()
+    body = {"id": "sea", "css": "html[data-palette=\"sea\"] { primary: red }", "errors": ["missing --accent"], "tokens": ["accent", "background"]}
+    assert client.post("/api/palette/repair", json=body).status_code == 403
+    for bad in ({**body, "css": 5}, {**body, "css": ""}, {**body, "css": "x" * 20001}, {**body, "id": "A b"}, {**body, "errors": "x"},
+                {**body, "errors": ["e"] * 61}, {**body, "tokens": ["ok", "NOT OK"]}, {**body, "tokens": []}):
+        r = client.post("/api/palette/repair", json=bad, headers=ORIGIN)
+        assert r.status_code == 400, (bad, r.status_code, r.text)
+    assert client.post("/api/palette/repair", content=b"x", headers=ORIGIN).status_code == 400
+    seen = {}
+
+    def stub(model, messages, **kw):
+        seen["call"] = (model, [dict(m) for m in messages], kw)
+        return "Here you go:\n```css\nhtml[data-palette=\"sea\"] { --accent: #123456; }\n```\nDone."
+
+    server.mdb.call_ollama = stub
+    r = client.post("/api/palette/repair", json={**body, "model": "not-a-model"}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json() == {"css": 'html[data-palette="sea"] { --accent: #123456; }'}, r.text
+    model, messages, kw = seen["call"]
+    assert model == server.mdb.DEFAULT_MODEL and kw.get("temperature") == 0.0, seen
+    text = "\n".join(m["content"] for m in messages)
+    assert "missing --accent" in text and "--background" in text and 'data-palette="sea"' in text, text
+    assert messages[0]["role"] == "system" and body["css"] not in messages[0]["content"], "user css must not sit in the system prompt"
+    assert server.HEAVY_LOCK.acquire(blocking=False), "lock left held"
+    server.HEAVY_LOCK.release()
+
+
+@check("z23. Palette repair failures: Ollama down is 503, empty or oversize reply is 502, a busy server is 409; lock always released")
+def _():
+    server, client = fresh_client()
+    body = {"id": "sea", "css": "a { b: c }", "errors": ["e"], "tokens": ["accent"]}
+    server.mdb.OllamaError = type("OllamaError", (Exception,), {})
+
+    def down(*a, **k):
+        raise server.mdb.OllamaError("down")
+
+    for stub, status, code in ((down, 503, "model_unavailable"), (lambda *a, **k: "  ", 502, "bad_output"),
+                               (lambda *a, **k: "x" * 20001, 502, "bad_output")):
+        server.mdb.call_ollama = stub
+        r = client.post("/api/palette/repair", json=body, headers=ORIGIN)
+        assert (r.status_code, r.json()["error"]) == (status, code), (status, r.status_code, r.text)
+        assert server.HEAVY_LOCK.acquire(blocking=False), "lock left held"
+        server.HEAVY_LOCK.release()
+    assert server.HEAVY_LOCK.acquire(blocking=False)
+    try:
+        r = client.post("/api/palette/repair", json=body, headers=ORIGIN)
+        assert (r.status_code, r.json()["error"]) == (409, "busy"), r.text
+    finally:
+        server.HEAVY_LOCK.release()
+
+
 def main():
     failed = [name for name, ok, _ in RESULTS if not ok]
     print()

@@ -3,6 +3,8 @@ import {
   AlertDialog,
   Button,
   Chip,
+  ListBox,
+  Select,
   Switch,
   Tabs,
   ToggleButton,
@@ -17,7 +19,8 @@ import { StoragePanel } from "../components/StoragePanel";
 import type { ThemeMode } from "../components/Sidebar";
 import { Scroll } from "../components/Scroll";
 import { SEG, SEG_ICON } from "../components/seg";
-import { PALETTES, type PaletteId } from "../palettes";
+import { PALETTES, type Palette, type PaletteId } from "../palettes";
+import { PaletteFixer } from "../components/PaletteFixer";
 
 type Props = {
   lang: Lang;
@@ -62,6 +65,13 @@ function Row({ label, help, children }: { label: string; help?: string; children
 
 const Rows = ({ children }: { children: ReactNode }) => (
   <div className="divide-y divide-[var(--separator)]">{children}</div>
+);
+
+const PaletteOption = ({ p, lang }: { p: Palette; lang: Lang }) => (
+  <span className="flex items-center gap-2">
+    <span className="size-2.5 shrink-0 rounded-full" style={{ background: p.dot }} />
+    <span className="truncate">{p.label[lang]}</span>
+  </span>
 );
 
 const mono = (text: ReactNode) => <span className="font-mono text-[13px]">{text}</span>;
@@ -171,25 +181,38 @@ export function Settings({
                   </ToggleButtonGroup>
                 </Row>
                 <Row label={t(lang, "paletteLabel")} help={t(lang, "paletteHelp")}>
-                  <ToggleButtonGroup
-                    selectionMode="single"
-                    disallowEmptySelection
-                    selectedKeys={[palette]}
-                    isDisabled={paletteBusy}
-                    onSelectionChange={(keys) => {
-                      const key = firstKey(keys);
-                      if (PALETTES.some((p) => p.id === key)) onPalette(key as PaletteId);
-                    }}
+                  <div className="flex flex-col items-end gap-2">
+                  <Select
+                    variant="secondary"
                     aria-label={t(lang, "paletteLabel")}
-                    className="w-fit gap-0.5 rounded-lg bg-default p-0.5"
+                    selectedKey={palette}
+                    isDisabled={paletteBusy}
+                    onSelectionChange={(key) => {
+                      if (key != null && PALETTES.some((p) => p.id === key)) onPalette(String(key));
+                    }}
+                    className="w-56 max-w-full"
                   >
-                    {PALETTES.map((p) => (
-                      <ToggleButton key={p.id} id={p.id} className={`${SEG} gap-1.5`}>
-                        <span className="size-2.5 rounded-full" style={{ background: p.dot }} />
-                        {t(lang, `palette_${p.id}` as const)}
-                      </ToggleButton>
-                    ))}
-                  </ToggleButtonGroup>
+                    <Select.Trigger>
+                      <Select.Value className="truncate">
+                        {() => {
+                          const cur = PALETTES.find((p) => p.id === palette) ?? PALETTES[0];
+                          return <PaletteOption p={cur} lang={lang} />;
+                        }}
+                      </Select.Value>
+                      <Select.Indicator />
+                    </Select.Trigger>
+                    <Select.Popover>
+                      <ListBox className="max-h-72 overflow-y-auto">
+                        {PALETTES.map((p) => (
+                          <ListBox.Item key={p.id} id={p.id} textValue={p.label[lang]}>
+                            <PaletteOption p={p} lang={lang} />
+                          </ListBox.Item>
+                        ))}
+                      </ListBox>
+                    </Select.Popover>
+                  </Select>
+                  <PaletteFixer lang={lang} />
+                  </div>
                 </Row>
                 <Row label={t(lang, "setPanelLabel")} help={t(lang, "setPanelHelp")}>
                   <Switch isSelected={panelOpen} onChange={onPanel}>

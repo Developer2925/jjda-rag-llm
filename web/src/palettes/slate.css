@@ -1,4 +1,5 @@
-/* Palette "slate". Overrides only colour tokens; loaded on demand by palettes.ts. */
+/* Palette "slate". Overrides only colour tokens; picked up automatically from this folder (see _template.css). */
+/* @palette en="Slate" ja="スレート" */
 html[data-palette="slate"] {
   --background: #f6f8fa;
   --foreground: #2a3441;
