@@ -133,6 +133,11 @@ body {
 .trace-trigger[data-hovered="true"],
 .trace-trigger[data-pressed="true"] { color: var(--foreground); }
 .trace-trigger { transition: color 120ms ease-out; }
+/* Dark theme: the muted text is already light, so hover alone is hard to see. Rest a step dimmer, hover near-white. */
+.dark .trace-trigger { color: color-mix(in srgb, var(--muted) 68%, var(--background)); }
+.dark .trace-trigger:hover,
+.dark .trace-trigger[data-hovered="true"],
+.dark .trace-trigger[data-pressed="true"] { color: var(--field-foreground); }
 
 /* Trace: the steps of a run. Rows fade in once; a running title shimmers. */
 .trace-row { animation: trace-in 160ms cubic-bezier(0.23, 1, 0.32, 1) both; }
