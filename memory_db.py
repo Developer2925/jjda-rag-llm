@@ -959,6 +959,10 @@ _USAGE: "contextvars.ContextVar[Optional[Dict[str, int]]]" = contextvars.Context
 )
 
 
+# Why the last Ollama call stopped: "stop" (finished) or "length" (cut off by the token cap).
+_LAST_DONE: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("jjda_done", default=None)
+
+
 def begin_usage() -> Dict[str, int]:
     scope = {"prompt": 0, "completion": 0, "load_ns": 0, "prompt_ns": 0, "eval_ns": 0, "calls": 0}
     _USAGE.set(scope)
@@ -1215,6 +1219,8 @@ def call_ollama(
         raise OllamaError(f"Ollamaエラー: {body['error']}")
     if isinstance(body, dict):
         _record_usage(body)
+        reason = body.get("done_reason")
+        _LAST_DONE.set(reason if isinstance(reason, str) else None)
 
     text = strip_think((body.get("message") or {}).get("content", ""))
     if not text.strip():
@@ -1578,7 +1584,7 @@ def compact_session(session_id: str, model: str) -> Dict[str, Any]:
 # summarized alone (map), the notes are merged until they fit one prompt, and one last call writes the
 # summary (reduce). The answer is stored as a normal chat turn, so follow-up questions see it.
 SUMMARY_PART_TOKENS = 3500  # model input per call; a longer prompt only makes each call slower
-SUMMARY_PART_OUT = 500
+SUMMARY_PART_OUT = 800  # Japanese notes need about 1.3 tokens per character; 500 cut them mid-sentence
 SUMMARY_MERGE_OUT = 600
 SUMMARY_FINAL_OUT = 1400
 SUMMARY_MAX_LEVELS = 12  # merge rounds; each round at least halves the notes, so this is never reached
@@ -1616,6 +1622,8 @@ _SUMMARY_TEXT = {
         "note": "【メモ{i}（p.{first}–{last}）】\n",
         "whole": "【資料本文】\n",
         "title": "資料名: {name}\n\n",
+        "tail": "\n\n（日本語だけで書いてください。資料が他の言語でも日本語に訳して書くこと。）",
+        "strict": "重要: 必ず日本語だけで書くこと。中国語や英語の文章は書かない。必要なら日本語に訳す。\n",
         "ask": "ファイルを要約: {name}",
         "cut": "\n\n（注：ファイルが大きいため、一部だけを要約しています。）",
     },
@@ -1641,6 +1649,8 @@ _SUMMARY_TEXT = {
         "note": "[Note {i} (p.{first}-{last})]\n",
         "whole": "[Text of the file]\n",
         "title": "File name: {name}\n\n",
+        "tail": "\n\n(Write in English only. Translate Japanese or any other language into English; keep names, product names and numbers as written.)",
+        "strict": "IMPORTANT: Write in English only. Do not write Japanese or Chinese sentences; translate them into English.\n",
         "ask": "Summarize file: {name}",
         "cut": "\n\n(Note: the file is large, so only part of it was summarized.)",
     },
@@ -1652,8 +1662,12 @@ _PAGE_REF_RE = re.compile(r"\(?\bp\.\s?\d+(?:\s?[,\u2013\u2014-]\s?(?:p\.\s?)?\d
 _LIST_NUM_RE = re.compile(r"^\s*\d+[.)\uff0e\u3001]\s*", re.M)
 
 
+_MAN_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(万|億)")
+
+
 def _number_key(token: str) -> str:
-    return unicodedata.normalize("NFKC", token).replace(",", "").rstrip(".")
+    key = unicodedata.normalize("NFKC", token).replace(",", "").rstrip(".")
+    return key if "." in key else (key.lstrip("0") or "0")
 
 
 def unverified_numbers(note: str, source: str) -> List[str]:
@@ -1661,7 +1675,12 @@ def unverified_numbers(note: str, source: str) -> List[str]:
     ignored; page marks and list numbers skipped). A small model sometimes changes a digit while copying; this
     catches that, not a wrong meaning. Each number once, in order, as written in the note."""
     text = _LIST_NUM_RE.sub("", _PAGE_REF_RE.sub(" ", unicodedata.normalize("NFKC", note or "")))
-    known = {_number_key(m.group()) for m in _NUM_RE.finditer(unicodedata.normalize("NFKC", source or ""))}
+    flat = unicodedata.normalize("NFKC", source or "")
+    known = {_number_key(m.group()) for m in _NUM_RE.finditer(flat)}
+    for m in _MAN_RE.finditer(flat):  # 74 万 is 740,000 and 2.5 億 is 250,000,000 when a note writes them out
+        value = float(m.group(1).replace(",", "")) * (10_000 if m.group(2) == "万" else 100_000_000)
+        if value == int(value):
+            known.add(str(int(value)))
     seen: List[str] = []
     for m in _NUM_RE.finditer(text):
         token = m.group().rstrip(",.")
@@ -1669,6 +1688,28 @@ def unverified_numbers(note: str, source: str) -> List[str]:
         if len(key.replace(".", "")) >= 2 and key not in known and token not in seen:
             seen.append(token)
     return seen
+
+
+def lang_ok(text: str, lang: str) -> bool:
+    """Is the text in the language asked for? English: mostly Latin letters. Japanese: mostly Japanese letters,
+    and kana among them (a Chinese text has Han characters but no kana). Short text is not judged."""
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) < 40:
+        return True
+    kana = sum(1 for c in letters if "\u3040" <= c <= "\u30ff")
+    cjk = kana + sum(1 for c in letters if "\u4e00" <= c <= "\u9fff")
+    if lang == "en":
+        return cjk / len(letters) <= 0.2
+    return cjk / len(letters) >= 0.2 and kana / max(cjk, 1) >= 0.08
+
+
+def drop_cut_line(text: str) -> str:
+    """A note cut off by the token cap ends mid-sentence: drop that last line (or mark a single line)."""
+    text = text.rstrip()
+    if not text:
+        return text
+    lines = text.split("\n")
+    return "\n".join(lines[:-1]).rstrip() if len(lines) > 1 else text + "…"
 
 
 def summary_part_chars(model: Optional[str]) -> int:
@@ -1737,17 +1778,26 @@ def summarize_attachment(
     if not parts:
         raise SummaryError("no_text")
 
-    def ask(system: str, user: str, out: int) -> str:
+    def once(system: str, user: str, out: int) -> Tuple[str, bool]:
         _check_cancel()
+        _LAST_DONE.set(None)
         text = call_ollama(
             model,
-            [{"role": "system", "content": system + t["rules"]}, {"role": "user", "content": user}],
+            [{"role": "system", "content": system + t["rules"]}, {"role": "user", "content": user + t["tail"]}],
             temperature=0.0,
             num_predict=out,
             timeout=600,
         )
         _check_cancel()
-        return text.strip()
+        return text.strip(), _LAST_DONE.get() == "length"
+
+    def ask(system: str, user: str, out: int) -> str:
+        text, cut = once(system, user, out)
+        if not lang_ok(text, lang):  # a small model copies the file's language: ask once more, firmly
+            again, cut_again = once(t["strict"] + system, user, out)
+            if lang_ok(again, lang):
+                text, cut = again, cut_again
+        return drop_cut_line(text) if cut else text
 
     title = t["title"].format(name=doc["name"])
     if len(parts) == 1:

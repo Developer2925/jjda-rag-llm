@@ -217,7 +217,7 @@ cd ~/Desktop/jjda-rag
 .venv/bin/python test_modes.py           # 12  モデル一覧、思考の切り替え、プロンプト
 .venv/bin/python test_skill_install.py   # 8   URL、zip、制限、警告
 .venv/bin/python test_attachments.py     # 28  添付、OCR経路、再読み取り、保存、ページ数の上限、未添付PDFのプレビュー
-.venv/bin/python test_summary.py         # 25  ファイルの要約（分割、統合、節ごとのメモ、数値の照合、進捗、停止、保存）
+.venv/bin/python test_summary.py         # 32  ファイルの要約（分割、統合、節ごとのメモ、言語の強制、途切れ、数値の照合、進捗、停止、保存）
 .venv/bin/python test_readers.py         # 22  txt/md/json/csv/docx の読み取り、文字コード、上限、拒否、プレビュー
 .venv/bin/python test_session_panel.py   # 23  詳細、指標、書き出し、Compact、ピン留め
 .venv/bin/python test_context.py         # 12  モデルごとのコンテキストウィンドウと自動圧縮の割合

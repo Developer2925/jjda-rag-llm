@@ -43,16 +43,19 @@ MODEL = mdb.DEFAULT_MODEL
 
 REAL_CALL = mdb.call_ollama
 CALLS = []  # (system, user, num_predict)
+CUT = set()  # call numbers (1-based) that the fake model reports as cut off by the token cap
 
 
 def fake_model(reply=lambda n, system, user: f"S{n}"):
     def call(model, messages, temperature=0.0, num_predict=0, timeout=0, think=False, on_delta=None):
         msgs = list(messages)
         CALLS.append((msgs[0]["content"], msgs[-1]["content"], num_predict))
+        mdb._LAST_DONE.set("length" if len(CALLS) in CUT else "stop")
         return reply(len(CALLS), msgs[0]["content"], msgs[-1]["content"])
 
     mdb.call_ollama = call
     CALLS.clear()
+    CUT.clear()
 
 
 def restore():
@@ -290,6 +293,103 @@ def _():
     assert "not found in the source" in answer and "1,425" in answer.split("not found in the source")[1]
     assert "1,428" not in answer.split("not found in the source")[1]
     restore()
+
+
+# ---------------------------------------------------------------- language, cut notes, numbers
+JA_NOTE = "- これは日本語のメモです。ARTEX が攻撃に使われています。本文の内容を日本語のまま書き写しました。(p.1)\n" * 3
+EN_NOTE = "- This is an English note. ARTEX is used in attacks and the text was translated into English. (p.1)\n" * 3
+ZH_NOTE = "- 这是中文的笔记。ARTEX 被用于攻击。内容已经被翻译成中文简体字。(p.1)\n" * 3
+
+
+@check("h  lang_ok: English must be mostly Latin; Japanese needs kana (Chinese has none); short text passes")
+def _():
+    ok = mdb.lang_ok
+    assert ok(EN_NOTE, "en") and not ok(JA_NOTE, "en") and not ok(ZH_NOTE, "en")
+    assert ok(JA_NOTE, "ja") and not ok(ZH_NOTE, "ja") and not ok(EN_NOTE, "ja")
+    assert ok("OK", "en") and ok("OK", "ja") and ok("", "en")  # too short to tell
+    mixed = "- ARTEX (ZDI-26-1099) は NVIDIA AIStore の脆弱性を悪用する。Megatron-LM と NeMo も対象。(p.18)\n" * 3
+    assert ok(mixed, "ja") and not ok(mixed, "en")
+
+
+@check("h2 a part note in the wrong language is asked for again once, with a firmer prompt; the retry is kept")
+def _():
+    pgs = pages_of(6, 900)
+    sid, aid = new_session_with_file(pgs)
+    seen = {}
+
+    def reply(n, system, user):
+        if "の一部" in system or "one part of a long document" in system:
+            seen.setdefault("part_calls", []).append(system)
+            return JA_NOTE if n == 1 else EN_NOTE  # the first call comes back Japanese, so it is asked again
+        return "Overview."
+
+    fake_model(reply)
+    run(sid, aid, lang="en")
+    parts = mdb.split_parts(pgs, mdb.summary_part_chars(MODEL))
+    assert len(seen["part_calls"]) == len(parts) + 1  # one retry, not more
+    assert "IMPORTANT" in seen["part_calls"][1] and "IMPORTANT" not in seen["part_calls"][0]
+    answer = mdb.get_messages(sid)[1]["content"]
+    assert "これは日本語" not in answer and answer.count("This is an English note") >= 3
+    restore()
+
+
+@check("h3 still the wrong language after the retry: kept as is, no endless retries")
+def _():
+    sid, aid = new_session_with_file(pages_of(6, 900))
+    fake_model(lambda n, s, u: ZH_NOTE if ("の一部" in s or "one part of a long document" in s) else "概要です。")
+    events = run(sid, aid, lang="ja")
+    parts = mdb.split_parts(pages_of(6, 900), mdb.summary_part_chars(MODEL))
+    part_calls = [c for c in CALLS if "の一部" in c[0] or "one part of a long document" in c[0]]
+    assert len(part_calls) == 2 * len(parts)  # each part asked at most twice
+    assert events[-1]["status"] == "done"
+    restore()
+
+
+@check("h4 every call names the output language at the end of the user turn")
+def _():
+    sid, aid = new_session_with_file(pages_of(8, 900))
+    fake_model(lambda n, s, u: "x")
+    run(sid, aid, lang="en")
+    assert all("English" in u[-200:] for _, u, _ in CALLS), [u[-80:] for _, u, _ in CALLS][:2]
+    restore()
+    sid, aid = new_session_with_file(pages_of(8, 900))
+    fake_model(lambda n, s, u: "x")
+    run(sid, aid, lang="ja")
+    assert all("日本語" in u[-200:] for _, u, _ in CALLS)
+    restore()
+
+
+@check("h5 a note cut off by the token cap loses its dangling last line; an uncut note is left alone")
+def _():
+    note = "- 完全な一行目です。(p.1)\n- 二行目も完全です。(p.2)\n- 三行目は途中で切れ"
+    sid, aid = new_session_with_file(pages_of(6, 900))
+    fake_model(lambda n, s, u: note if ("の一部" in s) else "概要。")
+    CUT.update({1})
+    run(sid, aid, lang="ja")
+    answer = mdb.get_messages(sid)[1]["content"]
+    first = answer.split("**p.")[1]
+    assert "二行目も完全です" in first and "途中で切れ" not in first
+    assert "途中で切れ" in answer  # the other parts were not cut, so they are untouched
+    restore()
+    assert mdb.drop_cut_line("- a (p.1)\n- b is cu") == "- a (p.1)"
+    assert mdb.drop_cut_line("one single cut line with no end") == "one single cut line with no end…"
+    assert mdb.drop_cut_line("") == ""
+
+
+@check("h6 numbers: 万/億 are converted, leading zeros ignored, a real change still flagged")
+def _():
+    f = mdb.unverified_numbers
+    src = "約 74 万ドル。全ワークスペースの 1.85%（約 10 万）。2.5 億円。2026 年 11 月 3 日。"
+    assert f("about $740,000 and 100,000 workspaces", src) == []
+    assert f("250,000,000 yen", src) == []
+    assert f("2026-11-03", src) == []  # date written the ISO way
+    assert f("about $750,000", src) == ["750,000"]
+    assert f("1,425", "1,428") == ["1,425"]
+
+
+@check("h7 the part output cap leaves room for Japanese notes")
+def _():
+    assert mdb.SUMMARY_PART_OUT >= 800 and mdb.SUMMARY_PART_OUT <= 1200
 
 
 # ---------------------------------------------------------------- failure
