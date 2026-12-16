@@ -18,6 +18,7 @@ from memory_db import (
     call_ollama,
     format_passages,
     grounding_notice,
+    language_and_instructions_block,
     strip_think,
 )
 
@@ -518,6 +519,7 @@ def run_agent(
     model: str,
     search_fn: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    instructions: Optional[Dict[str, str]] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """Run an agent step by step, yielding progress dicts for `st.status`."""
     try:
@@ -641,7 +643,7 @@ def run_agent(
                     except Exception as exc:  # noqa: BLE001
                         entry["error"] = f"検索失敗: {exc}"
                 prompt = build_prompt_messages(
-                    messages, passages, skill=skill, follow_up=False
+                    messages, passages, skill=skill, follow_up=False, instructions=instructions
                 )
                 draft = call_ollama(model, prompt, temperature=0.0, timeout=300)
                 entry["skill_id"] = skill["skill_id"]
@@ -665,6 +667,8 @@ def run_agent(
                     )
                     continue
                 evidence = format_passages(passages)
+                # The audit rewrites the final answer, so it must keep the user's language and rules.
+                audit_tail = language_and_instructions_block(latest or "", instructions)
                 audit_prompt = [
                     {
                         "role": "system",
@@ -674,6 +678,7 @@ def run_agent(
                             "各項目の巻・号・ページ・記事タイトルを照合してください。"
                             "資料に無い内容は「資料に記載なし」に置き換えてください。"
                             "出力は監査後の完成回答のみ。監査手続きの説明は書かないでください。"
+                            + ("\n\n" + audit_tail if audit_tail else "")
                         ),
                     },
                     {

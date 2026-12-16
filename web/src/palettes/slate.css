@@ -1,0 +1,60 @@
+/* Palette "slate". Overrides only colour tokens; loaded on demand by palettes.ts. */
+html[data-palette="slate"] {
+  --background: #f6f8fa;
+  --foreground: #2a3441;
+  --surface: #ffffff;
+  --surface-foreground: #12181f;
+  --surface-secondary: #eef2f6;
+  --surface-tertiary: #e3e9f0;
+  --overlay: #ffffff;
+  --overlay-foreground: #1f2933;
+  --accent: #3b6ea5;
+  --accent-foreground: #ffffff;
+  --default: #e4e9ef;
+  --default-foreground: #46515f;
+  --muted: #66717f;
+  --field-background: #ffffff;
+  --field-foreground: #12181f;
+  --field-placeholder: #66717f;
+  --field-border: #aab4c0;
+  --border: #d5dce4;
+  --separator: #e6ebf0;
+  --focus: #3b6ea5;
+  --link: #3b6ea5;
+  --success: #2f6b3c;
+  --warning: #8a5d00;
+  --danger: #a12f3a;
+  --sidebar: #eef2f6;
+  --sidebar-foreground: #343f4c;
+  --accent-soft: #dde8f4;
+}
+
+html[data-palette="slate"].dark {
+  --background: #1c2127;
+  --foreground: #c5ccd4;
+  --surface: #262d35;
+  --surface-foreground: #f3f6f9;
+  --surface-secondary: #171b20;
+  --surface-tertiary: #323a44;
+  --overlay: #262d35;
+  --overlay-foreground: #e4e8ec;
+  --accent: #6ea0d4;
+  --accent-foreground: #10202f;
+  --default: #323a44;
+  --default-foreground: #c5ccd4;
+  --muted: #9aa5b1;
+  --field-background: #262d35;
+  --field-foreground: #f3f6f9;
+  --field-placeholder: #9aa5b1;
+  --field-border: #4a5460;
+  --border: #323a44;
+  --separator: #323a44;
+  --focus: #6ea0d4;
+  --link: #6ea0d4;
+  --success: #86c796;
+  --warning: #e3c266;
+  --danger: #ee9ea3;
+  --sidebar: #171b20;
+  --sidebar-foreground: #c5ccd4;
+  --accent-soft: #25364a;
+}

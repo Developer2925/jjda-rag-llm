@@ -1,0 +1,60 @@
+/* Palette "moss". Overrides only colour tokens; loaded on demand by palettes.ts. */
+html[data-palette="moss"] {
+  --background: #f6f7f2;
+  --foreground: #2f3a30;
+  --surface: #ffffff;
+  --surface-foreground: #161a16;
+  --surface-secondary: #eff1e8;
+  --surface-tertiary: #e4e8da;
+  --overlay: #ffffff;
+  --overlay-foreground: #1f271f;
+  --accent: #3f7a5a;
+  --accent-foreground: #ffffff;
+  --default: #e6e9dd;
+  --default-foreground: #474f45;
+  --muted: #646c60;
+  --field-background: #ffffff;
+  --field-foreground: #161a16;
+  --field-placeholder: #646c60;
+  --field-border: #b0b7a6;
+  --border: #d9ddd0;
+  --separator: #e8ebe1;
+  --focus: #3f7a5a;
+  --link: #3f7a5a;
+  --success: #2f6b3c;
+  --warning: #8a5d00;
+  --danger: #a12f3a;
+  --sidebar: #eff1e8;
+  --sidebar-foreground: #3a443a;
+  --accent-soft: #dcebe1;
+}
+
+html[data-palette="moss"].dark {
+  --background: #1d221e;
+  --foreground: #c6cdc3;
+  --surface: #262c27;
+  --surface-foreground: #f4f7f2;
+  --surface-secondary: #181c19;
+  --surface-tertiary: #323932;
+  --overlay: #262c27;
+  --overlay-foreground: #e4e8e2;
+  --accent: #6fb28a;
+  --accent-foreground: #0f2218;
+  --default: #323932;
+  --default-foreground: #c6cdc3;
+  --muted: #9ba597;
+  --field-background: #262c27;
+  --field-foreground: #f4f7f2;
+  --field-placeholder: #9ba597;
+  --field-border: #4b554a;
+  --border: #323932;
+  --separator: #323932;
+  --focus: #6fb28a;
+  --link: #6fb28a;
+  --success: #86c796;
+  --warning: #e3c266;
+  --danger: #ee9ea3;
+  --sidebar: #181c19;
+  --sidebar-foreground: #c6cdc3;
+  --accent-soft: #25382c;
+}

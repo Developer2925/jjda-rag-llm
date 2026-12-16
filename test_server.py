@@ -94,8 +94,61 @@ class FakeMDB:
         self.compacted = getattr(self, "compacted", []) + [(session_id, model)]
         return getattr(self, "compact_result", {"compacted": True, "covered": 2, "summary_chars": 10})
 
-    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None):
+    INSTRUCTIONS_MAX = 2000
+    settings = {}
+    global_text = ""
+    chat_text = {}
+    global_lang = "auto"
+    chat_lang = {}
+    LANGUAGES = ("auto", "en", "ja")
+
+    def get_setting(self, key):
+        return self.settings.get(key)
+
+    def set_setting(self, key, value):
+        self.settings[key] = value
+
+    def get_instructions(self, session_id):
+        return {
+            "global": self.global_text,
+            "chat": self.chat_text.get(session_id, ""),
+            "language_global": self.global_lang,
+            "language_chat": self.chat_lang.get(session_id, "auto"),
+        }
+
+    def get_session_instructions(self, session_id):
+        return self.chat_text.get(session_id, "")
+
+    def get_global_language(self):
+        return self.global_lang
+
+    def set_global_language(self, value):
+        self.global_lang = value
+        return value
+
+    def get_session_language(self, session_id):
+        return self.chat_lang.get(session_id, "auto")
+
+    def set_session_language(self, session_id, value):
+        self.chat_lang[session_id] = value
+        return value
+
+    def get_global_instructions(self):
+        return self.global_text
+
+    def set_global_instructions(self, text):
+        self.global_text = text.strip()
+        return self.global_text
+
+    def set_session_instructions(self, session_id, text):
+        if session_id == self.MISSING:
+            return None
+        self.chat_text[session_id] = text.strip()
+        return self.chat_text[session_id]
+
+    def build_prompt_messages(self, history, hits, skill=None, follow_up=False, summary=None, instructions=None):
         self.prompt_summary = summary
+        self.prompt_instructions = instructions
         return [{"role": "user", "content": "prompt"}]
 
     def call_ollama(self, model, messages, temperature=0.0, timeout=300):
@@ -167,8 +220,16 @@ class FakeRAG:
     empty = False
     ocr_blocked = False
 
+    ocr_setting = None
+
     def ocr_enabled(self):
+        return bool(self.ocr_setting)
+
+    def ocr_forced(self):
         return False
+
+    def set_ocr_setting(self, on):
+        self.ocr_setting = on
 
     def hybrid_search(self, query, top_k=5, affected_party_filter="all", recency_boost=0.0):
         if self.empty:
@@ -259,7 +320,8 @@ class FakeStudio:
     def duplicate_agent(self, agent_id, new_id, new_name=""):
         return {"agent_id": new_id}
 
-    def run_agent(self, agent, history, model, should_cancel=None):
+    def run_agent(self, agent, history, model, should_cancel=None, instructions=None):
+        self.agent_instructions = instructions
         yield {"status": "progress", "message": "step 1"}
         yield {
             "status": "done",
@@ -789,7 +851,7 @@ def _():
 
     server, client = fresh_client()
 
-    def agent(agent, history, model, should_cancel=None):
+    def agent(agent, history, model, should_cancel=None, instructions=None):
         yield {"status": "progress", "message": "step 1"}
         server.ACTIVE_RUN.cancel()
         assert should_cancel() is True  # the engine sees the stop between steps
@@ -881,13 +943,97 @@ def _():
     assert server.mdb.prompt_summary == {"text": "要約", "upto_id": 3}, server.mdb.prompt_summary
 
 
+@check("y10. the chat's rules and the global rules reach the prompt builder and the agent")
+def _():
+    server, client = fresh_client()
+    import uuid
+
+    sid = str(uuid.uuid4())
+    server.mdb.global_text = "Answer in English."
+    server.mdb.chat_text = {sid: "Use short bullets."}
+    client.post("/api/chat", json={"text": "a", "model": "qwen3:8b", "session_id": sid}, headers=ORIGIN)
+    assert server.mdb.prompt_instructions == {
+        "global": "Answer in English.", "chat": "Use short bullets.", "language_global": "auto", "language_chat": "auto",
+    }, server.mdb.prompt_instructions
+    client.post("/api/chat", json={"text": "a", "agent_id": "clinical_investigator", "session_id": sid}, headers=ORIGIN)
+    ai = getattr(server.studio, "agent_instructions", None)
+    assert ai == {
+        "global": "Answer in English.", "chat": "Use short bullets.", "language_global": "auto", "language_chat": "auto",
+    }, ai
+
+
+@check("y11. global instructions: read, replace, clear; bad body, too long, wrong type and a missing header are refused")
+def _():
+    server, client = fresh_client()
+    assert client.get("/api/instructions").json() == {"text": "", "language": "auto", "max": 2000}
+    ok = client.put("/api/instructions", json={"text": "Always answer in English. 090-1234-5678"}, headers=ORIGIN)
+    assert ok.status_code == 200 and "[phone]" in ok.json()["text"] and "090" not in ok.json()["text"], ok.text
+    assert server.mdb.global_text.startswith("Always answer in English.")
+    assert client.put("/api/instructions", json={"text": ""}, headers=ORIGIN).json()["text"] == ""
+    for bad in ({"text": "x" * 2001}, {"text": 5}, {"text": ["a"]}):
+        r = client.put("/api/instructions", json=bad, headers=ORIGIN)
+        assert r.status_code == 400 and r.json()["error"] == "bad_instructions", (bad, r.text)
+    assert client.put("/api/instructions", data="not json", headers=ORIGIN).status_code == 400
+    lang = client.put("/api/instructions", json={"text": "", "language": "en"}, headers=ORIGIN)
+    assert lang.status_code == 200 and lang.json()["language"] == "en" and server.mdb.global_lang == "en", lang.text
+    keep = client.put("/api/instructions", json={"text": "Be brief."}, headers=ORIGIN)
+    assert keep.json()["language"] == "en", "a save without a language keeps the stored one"
+    for bad in ({"text": "", "language": "fr"}, {"text": "", "language": 1}, {"text": "", "language": ["en"]}):
+        r = client.put("/api/instructions", json=bad, headers=ORIGIN)
+        assert r.status_code == 400 and r.json()["error"] == "bad_instructions", (bad, r.text)
+    assert server.mdb.global_lang == "en", "a refused save changes nothing"
+    assert client.put("/api/instructions", json={"text": "x"}).status_code == 403, "needs Origin and X-JJDA"
+
+
+@check("y12. chat instructions: validated id, 404 for a missing chat, saved and cleared")
+def _():
+    server, client = fresh_client()
+    import uuid
+
+    sid = str(uuid.uuid4())
+    url = f"/api/sessions/{sid}/instructions"
+    ok = client.put(url, json={"text": "Answer in English."}, headers=ORIGIN)
+    assert ok.status_code == 200 and server.mdb.chat_text[sid] == "Answer in English.", ok.text
+    assert client.put(url, json={"text": ""}, headers=ORIGIN).json()["text"] == ""
+    assert client.put("/api/sessions/not-a-uuid/instructions", json={"text": "x"}, headers=ORIGIN).status_code == 400
+    missing = client.put(f"/api/sessions/{server.mdb.MISSING}/instructions", json={"text": "x"}, headers=ORIGIN)
+    assert missing.status_code == 404, missing.text
+    assert client.put(url, json={"text": "y" * 2001}, headers=ORIGIN).status_code == 400
+    assert client.put(url, json={"text": "x"}).status_code == 403
+    en = client.put(url, json={"text": "", "language": "ja"}, headers=ORIGIN)
+    assert en.status_code == 200 and en.json()["language"] == "ja" and server.mdb.chat_lang[sid] == "ja", en.text
+    assert client.put(url, json={"text": "", "language": "fr"}, headers=ORIGIN).status_code == 400
+    server.mdb.get_session = lambda i: None if i == server.mdb.MISSING else {"id": i}
+    assert client.get(url).json() == {"text": "", "language": "ja", "max": 2000}
+    assert client.get(f"/api/sessions/{server.mdb.MISSING}/instructions").status_code == 404
+
+
+@check("y13. OCR switch: needs an explicit acknowledgement to turn on, turns off at once, status shows it")
+def _():
+    server, client = fresh_client()
+    url = "/api/settings/ocr"
+    assert client.put(url, json={"enabled": "yes"}, headers=ORIGIN).status_code == 400
+    assert client.put(url, json={}, headers=ORIGIN).status_code == 400
+    refused = client.put(url, json={"enabled": True}, headers=ORIGIN)
+    assert refused.status_code == 400 and refused.json()["error"] == "ack_required", refused.text
+    assert client.put(url, json={"enabled": True, "acknowledge": "true"}, headers=ORIGIN).status_code == 400, "only JSON true"
+    assert server.rag.ocr_setting is None, "nothing may change before the acknowledgement"
+    on = client.put(url, json={"enabled": True, "acknowledge": True}, headers=ORIGIN)
+    assert on.status_code == 200 and on.json() == {"ocr_enabled": True, "ocr_forced": False}, on.text
+    assert server.mdb.settings["ocr"] == "1" and server.rag.ocr_setting is True
+    assert client.get("/api/status").json()["ocr_enabled"] is True
+    off = client.put(url, json={"enabled": False}, headers=ORIGIN)
+    assert off.json()["ocr_enabled"] is False and server.mdb.settings["ocr"] == "0"
+    assert client.put(url, json={"enabled": False}).status_code == 403
+
+
 @check("z. /api/status reports the context limit; startup creates the DB schema")
 def _():
     server, client = fresh_client()
     with TestClient(server.app, base_url="http://127.0.0.1:8600") as live:  # runs startup handlers
         status = live.get("/api/status").json()
         assert status["context_limit"] == 8192
-        assert status["ocr_enabled"] is False, status  # settings screen shows the OCR switch, read-only
+        assert status["ocr_enabled"] is False, status  # off until the user switches it on in Settings
     assert getattr(server.mdb, "db_ready", False), "server must call mdb.init_db() at startup"
 
 

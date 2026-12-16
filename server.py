@@ -193,6 +193,7 @@ async def api_status(request: Request):
             "count": count,
             "context_limit": mdb.clamp_num_ctx(mdb.NUM_CTX),
             "ocr_enabled": rag.ocr_enabled(),
+            "ocr_forced": rag.ocr_forced(),
         }
     )
 
@@ -304,6 +305,87 @@ async def session_compact(request: Request):
             ACTIVE_RUN = None
         HEAVY_LOCK.release()
     return JSONResponse(result)
+
+
+async def settings_ocr(request: Request):
+    """Switch OCR for scanned PDFs on or off. Turning it on needs `acknowledge: true`:
+    the yomitoku weights are CC BY-NC-SA (non-commercial), and that choice is the user's."""
+    data = await _json(request)
+    if data is None or not isinstance(data.get("enabled"), bool):
+        return _bad("bad_json")
+    enabled = data["enabled"]
+    if enabled and data.get("acknowledge") is not True:
+        return _bad("ack_required")
+    await run_in_threadpool(mdb.set_setting, "ocr", "1" if enabled else "0")
+    rag.set_ocr_setting(enabled)
+    return JSONResponse({"ocr_enabled": rag.ocr_enabled(), "ocr_forced": rag.ocr_forced()})
+
+
+async def _instructions_body(request: Request) -> Optional[Tuple[str, Optional[str]]]:
+    """(text, language) from a JSON body; None when it is bad, too long or names an unknown language."""
+    data = await _json(request)
+    if data is None or not isinstance(data.get("text", ""), str):
+        return None
+    text = data.get("text", "")
+    if len(text) > mdb.INSTRUCTIONS_MAX:
+        return None
+    language = data.get("language")
+    if language is not None and language not in mdb.LANGUAGES:
+        return None
+    return await run_in_threadpool(mdb.scrub_pii, text), language
+
+
+async def instructions_global(request: Request):
+    """Rules for every chat (GET reads, PUT replaces; empty text clears)."""
+    if request.method == "GET":
+        return JSONResponse(
+            {
+                "text": await run_in_threadpool(mdb.get_global_instructions),
+                "language": await run_in_threadpool(mdb.get_global_language),
+                "max": mdb.INSTRUCTIONS_MAX,
+            }
+        )
+    body = await _instructions_body(request)
+    if body is None:
+        return _bad("bad_instructions")
+    text, language = body
+    saved = await run_in_threadpool(mdb.set_global_instructions, text)
+    kept = (
+        await run_in_threadpool(mdb.set_global_language, language)
+        if language is not None
+        else await run_in_threadpool(mdb.get_global_language)
+    )
+    return JSONResponse({"text": saved, "language": kept, "max": mdb.INSTRUCTIONS_MAX})
+
+
+async def session_instructions(request: Request):
+    """Rules for one chat (GET reads, PUT replaces; empty text clears)."""
+    session_id = request.path_params["session_id"]
+    if not _valid_session_id(session_id):
+        return _bad("bad_id")
+    if request.method == "GET":
+        if await run_in_threadpool(mdb.get_session, session_id) is None:
+            return _bad("not_found", 404)
+        return JSONResponse(
+            {
+                "text": await run_in_threadpool(mdb.get_session_instructions, session_id),
+                "language": await run_in_threadpool(mdb.get_session_language, session_id),
+                "max": mdb.INSTRUCTIONS_MAX,
+            }
+        )
+    body = await _instructions_body(request)
+    if body is None:
+        return _bad("bad_instructions")
+    text, language = body
+    saved = await run_in_threadpool(mdb.set_session_instructions, session_id, text)
+    if saved is None:
+        return _bad("not_found", 404)
+    kept = (
+        await run_in_threadpool(mdb.set_session_language, session_id, language)
+        if language is not None
+        else await run_in_threadpool(mdb.get_session_language, session_id)
+    )
+    return JSONResponse({"text": saved, "language": kept, "max": mdb.INSTRUCTIONS_MAX})
 
 
 EXPORT_FORMATS = {
@@ -468,6 +550,8 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
         yield _sse("done", {"session_id": session_id})
         return
 
+    instructions = await run_in_threadpool(mdb.get_instructions, session_id)
+
     mode_used = "chat"
     citations: List[Dict[str, Any]] = []
     trace: List[Dict[str, Any]] = []
@@ -476,7 +560,9 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
     if agent:
         mode_used = f"agent:{agent['agent_id']}"
         yield _sse("status", {"stage": "agent", "detail": agent["agent_id"]})
-        iterator = studio.run_agent(agent, history, model, should_cancel=lambda: token.cancelled)
+        iterator = studio.run_agent(
+            agent, history, model, should_cancel=lambda: token.cancelled, instructions=instructions
+        )
         agent_started = time.perf_counter()
         async for event in _async_events(iterator):
             state = event.get("status")
@@ -559,7 +645,7 @@ async def _chat_run(data: Dict[str, Any], token) -> AsyncIterator[bytes]:
             summary = await run_in_threadpool(mdb.get_summary, session_id)
             prompt = await run_in_threadpool(
                 mdb.build_prompt_messages, history, hits, skill=skill, follow_up=user_turns > 1,
-                summary=summary,
+                summary=summary, instructions=instructions,
             )
             answer = await run_in_threadpool(
                 mdb.call_ollama, model, prompt, temperature=0.0, timeout=300
@@ -856,6 +942,9 @@ routes = [
     Route("/api/sessions/{session_id}/messages", session_messages, methods=["GET"]),
     Route("/api/sessions/{session_id}/details", session_details, methods=["GET"]),
     Route("/api/sessions/{session_id}/compact", session_compact, methods=["POST"]),
+    Route("/api/sessions/{session_id}/instructions", session_instructions, methods=["GET", "PUT"]),
+    Route("/api/instructions", instructions_global, methods=["GET", "PUT"]),
+    Route("/api/settings/ocr", settings_ocr, methods=["PUT"]),
     Route("/api/sessions/{session_id}/export", session_export, methods=["GET"]),
     Route("/api/chat", api_chat, methods=["POST"]),
     Route("/api/chat/stop", api_chat_stop, methods=["POST"]),
@@ -884,6 +973,7 @@ async def not_built(request: Request):
 @asynccontextmanager
 async def lifespan(_app):
     mdb.init_db()  # creates or migrates the SQLite schema (was Streamlit-only)
+    rag.set_ocr_setting(mdb.get_setting("ocr") == "1")
     yield
 
 

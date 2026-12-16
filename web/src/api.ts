@@ -8,7 +8,7 @@ export type SystemStatus = {
   [key: string]: unknown;
 };
 
-export type Status = { system: SystemStatus; models: string[]; count: number; context_limit?: number; ocr_enabled?: boolean };
+export type Status = { system: SystemStatus; models: string[]; count: number; context_limit?: number; ocr_enabled?: boolean; ocr_forced?: boolean };
 
 export type Skill = {
   skill_id: string;
@@ -88,6 +88,7 @@ export type PerfSummary = {
 };
 
 export type SessionDetails = {
+  instructions?: Rules;
   session: Session & { created_at?: string };
   messages_total: number;
   user_messages: number;
@@ -162,6 +163,20 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return (await res.json()) as T;
 }
 
+export type AnswerLanguage = "auto" | "en" | "ja";
+export type InstructionsDoc = { text: string; language: AnswerLanguage; max: number };
+export type Rules = { text: string; language: AnswerLanguage };
+export const getInstructions = () => request<InstructionsDoc>("GET", "/api/instructions");
+export const putInstructions = (rules: Rules) =>
+  request<InstructionsDoc>("PUT", "/api/instructions", rules);
+export const putSessionInstructions = (id: string, rules: Rules) =>
+  request<InstructionsDoc>("PUT", `/api/sessions/${id}/instructions`, rules);
+/** Turning OCR on needs the licence acknowledgement; the server refuses without it. */
+export const setOcr = (enabled: boolean, acknowledge = false) =>
+  request<{ ocr_enabled: boolean; ocr_forced: boolean }>("PUT", "/api/settings/ocr", {
+    enabled,
+    acknowledge,
+  });
 export const getStatus = () => request<Status>("GET", "/api/status");
 export const listSkills = async () =>
   (await request<{ items: Skill[] }>("GET", "/api/skills")).items ?? [];

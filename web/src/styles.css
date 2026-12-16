@@ -197,3 +197,31 @@ textarea::-webkit-scrollbar-thumb {
   border-radius: 9999px;
   background: color-mix(in oklab, var(--muted) 55%, transparent);
 }
+
+/* Chart tooltip: fades in on first hover; moving between marks keeps the same element, so it just follows. */
+.chart-tip {
+  transform: translateY(calc(-100% - 8px));
+  transform-origin: bottom center;
+  animation: chart-tip-in 125ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+@keyframes chart-tip-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(-100% - 4px)) scale(0.97);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chart-tip {
+    animation: none;
+  }
+}
+
+/* Palette loader: fades in quickly so a fast load does not flash. */
+.palette-loader {
+  animation: palette-loader-in 120ms ease-out;
+}
+@keyframes palette-loader-in {
+  from {
+    opacity: 0;
+  }
+}

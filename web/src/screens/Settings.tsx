@@ -1,30 +1,45 @@
 import { useState, type ReactNode } from "react";
-import { Button, Chip, Switch, Tabs, ToggleButton, ToggleButtonGroup } from "@heroui/react";
+import {
+  AlertDialog,
+  Button,
+  Chip,
+  Switch,
+  Tabs,
+  ToggleButton,
+  ToggleButtonGroup,
+  toast,
+} from "@heroui/react";
 import { Desktop, Moon, Sun } from "@phosphor-icons/react";
 import { fmt, t, type Lang } from "../i18n";
-import type { Status } from "../api";
+import { getInstructions, putInstructions, setOcr, type Rules, type Status } from "../api";
+import { InstructionsEditor } from "../components/InstructionsEditor";
 import type { ThemeMode } from "../components/Sidebar";
 import { Scroll } from "../components/Scroll";
-
-// Neutral segmented control: selected segment is raised, never accent-tinted.
-const SEG =
-  "h-8 min-w-0 rounded-md! bg-transparent px-3 text-[13px] text-default-foreground data-[selected=true]:bg-surface data-[selected=true]:text-foreground";
-
-const SEG_ICON = SEG.replace("px-3", "w-9 px-0");
+import { SEG, SEG_ICON } from "../components/seg";
+import { PALETTES, type PaletteId } from "../palettes";
 
 type Props = {
   lang: Lang;
   theme: ThemeMode;
   onLang: (lang: Lang) => void;
   onTheme: (theme: ThemeMode) => void;
+  palette: PaletteId;
+  /** True while a palette's stylesheet is loading; the app shows a loader over everything. */
+  paletteBusy: boolean;
+  onPalette: (palette: PaletteId) => void;
   status: Status | null;
   chatCount: number;
   panelOpen: boolean;
   onPanel: (open: boolean) => void;
   onOpenLibrary: () => void;
+  /** The server's status changed (OCR switch); reload it. */
+  onStatusChange: () => void;
 };
 
-type Section = "general" | "models" | "privacy" | "data" | "about";
+type Section = "general" | "instructions" | "models" | "privacy" | "data" | "about";
+
+const loadGlobal = () => getInstructions().then(({ text, language }) => ({ text, language }));
+const saveGlobal = (rules: Rules) => putInstructions(rules).then(({ text, language }) => ({ text, language }));
 
 function firstKey(keys: unknown): string | null {
   if (keys === "all" || keys == null) return null;
@@ -55,15 +70,30 @@ export function Settings({
   theme,
   onLang,
   onTheme,
+  palette,
+  paletteBusy,
+  onPalette,
   status,
   chatCount,
   panelOpen,
   onPanel,
   onOpenLibrary,
+  onStatusChange,
 }: Props) {
   const [section, setSection] = useState<Section>("general");
+  const [ocrAsk, setOcrAsk] = useState(false);
+  const changeOcr = async (enabled: boolean) => {
+    try {
+      await setOcr(enabled, enabled);
+      onStatusChange();
+    } catch {
+      toast(t(lang, "ocrFailed"), { timeout: 4000 });
+    }
+    setOcrAsk(false);
+  };
   const sections: [Section, string][] = [
     ["general", t(lang, "setGeneral")],
+    ["instructions", t(lang, "setInstructions")],
     ["models", t(lang, "setModels")],
     ["privacy", t(lang, "setPrivacy")],
     ["data", t(lang, "setData")],
@@ -138,6 +168,27 @@ export function Settings({
                     </ToggleButton>
                   </ToggleButtonGroup>
                 </Row>
+                <Row label={t(lang, "paletteLabel")} help={t(lang, "paletteHelp")}>
+                  <ToggleButtonGroup
+                    selectionMode="single"
+                    disallowEmptySelection
+                    selectedKeys={[palette]}
+                    isDisabled={paletteBusy}
+                    onSelectionChange={(keys) => {
+                      const key = firstKey(keys);
+                      if (PALETTES.some((p) => p.id === key)) onPalette(key as PaletteId);
+                    }}
+                    aria-label={t(lang, "paletteLabel")}
+                    className="w-fit gap-0.5 rounded-lg bg-default p-0.5"
+                  >
+                    {PALETTES.map((p) => (
+                      <ToggleButton key={p.id} id={p.id} className={`${SEG} gap-1.5`}>
+                        <span className="size-2.5 rounded-full" style={{ background: p.dot }} />
+                        {t(lang, `palette_${p.id}` as const)}
+                      </ToggleButton>
+                    ))}
+                  </ToggleButtonGroup>
+                </Row>
                 <Row label={t(lang, "setPanelLabel")} help={t(lang, "setPanelHelp")}>
                   <Switch isSelected={panelOpen} onChange={onPanel}>
                     <Switch.Content aria-label={t(lang, "setPanelLabel")}>
@@ -151,6 +202,16 @@ export function Settings({
                   {t(lang, "setTzValue")}
                 </Row>
               </Rows>
+            </Tabs.Panel>
+
+            <Tabs.Panel id="instructions">
+              <div className="py-5">
+                <p className="text-[15px] font-medium">{t(lang, "instrGlobalLabel")}</p>
+                <p className="mb-4 mt-1 text-[13px] leading-5 text-[var(--muted)]">
+                  {t(lang, "instrGlobalHelp")}
+                </p>
+                <InstructionsEditor lang={lang} load={loadGlobal} save={saveGlobal} />
+              </div>
             </Tabs.Panel>
 
             <Tabs.Panel id="models">
@@ -180,10 +241,21 @@ export function Settings({
                   </Chip>
                 </Row>
                 <Row label={t(lang, "setOcr")} help={t(lang, "setOcrHelp")}>
-                  <Chip variant="secondary">
-                    <Chip.Label>{status?.ocr_enabled ? t(lang, "on") : t(lang, "off")}</Chip.Label>
-                  </Chip>
+                  <Switch
+                    isSelected={Boolean(status?.ocr_enabled)}
+                    isDisabled={!status || Boolean(status.ocr_forced)}
+                    onChange={(on) => (on ? setOcrAsk(true) : void changeOcr(false))}
+                  >
+                    <Switch.Content aria-label={t(lang, "setOcr")}>
+                      <Switch.Control>
+                        <Switch.Thumb />
+                      </Switch.Control>
+                    </Switch.Content>
+                  </Switch>
                 </Row>
+                {status?.ocr_forced ? (
+                  <p className="py-3 text-[13px] leading-5 text-[var(--muted)]">{t(lang, "ocrForced")}</p>
+                ) : null}
               </Rows>
             </Tabs.Panel>
 
@@ -214,6 +286,28 @@ export function Settings({
           </div>
         </Tabs>
       </div>
+          <AlertDialog.Backdrop isOpen={ocrAsk} onOpenChange={setOcrAsk}>
+        <AlertDialog.Container>
+          <AlertDialog.Dialog className="sm:max-w-[460px]">
+            <AlertDialog.CloseTrigger />
+            <AlertDialog.Header>
+              <AlertDialog.Icon status="warning" />
+              <AlertDialog.Heading>{t(lang, "ocrDialogTitle")}</AlertDialog.Heading>
+            </AlertDialog.Header>
+            <AlertDialog.Body>
+              <p>{t(lang, "ocrLicenceBody")}</p>
+            </AlertDialog.Body>
+            <AlertDialog.Footer>
+              <Button slot="close" variant="tertiary">
+                {t(lang, "cancel")}
+              </Button>
+              <Button variant="primary" onPress={() => void changeOcr(true)}>
+                {t(lang, "ocrConfirm")}
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Dialog>
+        </AlertDialog.Container>
+      </AlertDialog.Backdrop>
     </Scroll>
   );
 }

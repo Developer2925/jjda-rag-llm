@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, Drawer, Toast, toast } from "@heroui/react";
+import { Button, Drawer, Spinner, Toast, toast } from "@heroui/react";
 import { List } from "@phosphor-icons/react";
 import { Sidebar, type ThemeMode, type View } from "./components/Sidebar";
 import { Agents } from "./screens/Agents";
@@ -23,6 +23,7 @@ import { t, type Lang } from "./i18n";
 import { formatRoute, parseRoute, type Route } from "./route";
 import { useChat } from "./useChat";
 import { Scroll } from "./components/Scroll";
+import { applyPalette, readPalette, type PaletteId } from "./palettes";
 
 const THEME_KEY = "jjda.theme";
 const LANG_KEY = "jjda.lang";
@@ -41,6 +42,8 @@ function readLang(): Lang {
 export default function App() {
   const [lang, setLang] = useState<Lang>(readLang);
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
+  const [palette, setPalette] = useState<PaletteId>(readPalette);
+  const [paletteBusy, setPaletteBusy] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
   const view = route.view;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -73,6 +76,22 @@ export default function App() {
       (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
     document.documentElement.classList.toggle("dark", dark);
   }, [theme]);
+
+  // Switch palette: show the loader until the stylesheet is in, and for at least 400 ms so it reads as a step.
+  const changePalette = useCallback(
+    async (next: PaletteId) => {
+      if (paletteBusy || next === palette) return;
+      setPaletteBusy(true);
+      try {
+        await Promise.all([applyPalette(next), new Promise((done) => setTimeout(done, 400))]);
+        setPalette(next);
+      } catch {
+        toast(t(lang, "paletteFailed"), { timeout: 4000 });
+      }
+      setPaletteBusy(false);
+    },
+    [paletteBusy, palette, lang],
+  );
 
   useEffect(() => {
     localStorage.setItem(PANEL_KEY, panelOpen ? "open" : "closed");
@@ -211,11 +230,15 @@ export default function App() {
               theme={theme}
               onLang={setLang}
               onTheme={setTheme}
+              palette={palette}
+              paletteBusy={paletteBusy}
+              onPalette={(id) => void changePalette(id)}
               status={status}
               chatCount={sessions.length}
               panelOpen={panelOpen}
               onPanel={setPanelOpen}
               onOpenLibrary={() => go("library")}
+              onStatusChange={() => void reloadStatus()}
             />
           ) : view === "library" ? (
             <Library lang={lang} onChanged={() => void reloadStatus()} />
@@ -267,6 +290,19 @@ export default function App() {
           <Drawer.Dialog className="w-[264px] p-0">{sidebar}</Drawer.Dialog>
         </Drawer.Content>
       </Drawer.Backdrop>
+
+      {paletteBusy ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="palette-loader fixed inset-0 z-[60] grid place-items-center bg-[color-mix(in_oklab,var(--background)_82%,transparent)] backdrop-blur-[2px]"
+        >
+          <div className="flex items-center gap-3 rounded-xl border border-[var(--separator)] bg-[var(--overlay)] px-4 py-3 text-[14px] text-[var(--overlay-foreground)]">
+            <Spinner size="sm" />
+            {t(lang, "paletteLoading")}
+          </div>
+        </div>
+      ) : null}
 
       <Toast.Provider placement="bottom end" />
     </div>

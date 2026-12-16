@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Chip, Skeleton, Spinner } from "@heroui/react";
-import { FilePdf, Sparkle, SidebarSimple } from "@phosphor-icons/react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, Button, Chip, Popover, Skeleton, Spinner } from "@heroui/react";
+import { FilePdf, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
 import ReactMarkdown from "react-markdown";
 import { Composer } from "../components/Composer";
 import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
 import { SourceDrawer } from "../components/SourceDrawer";
 import { fmt, t, type Lang } from "../i18n";
-import type { Citation } from "../api";
+import { getSessionDetails, putSessionInstructions, type Citation, type Rules } from "../api";
+import { InstructionsEditor } from "../components/InstructionsEditor";
 import type { ChatState } from "../useChat";
 import { Scroll } from "../components/Scroll";
 import { SessionPanel } from "../components/SessionPanel";
@@ -48,6 +49,20 @@ function useElapsed(startedAt: number | null) {
   return startedAt === null ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
 }
 
+/** The chat's own rules; the load and save callbacks follow the chat id. */
+function ChatInstructions({ lang, sessionId }: { lang: Lang; sessionId: string }) {
+  const load = useCallback(
+    () => getSessionDetails(sessionId).then((d): Rules => d.instructions ?? { text: "", language: "auto" }),
+    [sessionId],
+  );
+  const save = useCallback(
+    (rules: Rules) =>
+      putSessionInstructions(sessionId, rules).then(({ text, language }): Rules => ({ text, language })),
+    [sessionId],
+  );
+  return <InstructionsEditor lang={lang} load={load} save={save} rows={4} />;
+}
+
 export function Chat({
   lang, chat, title, skillName, onSend, onSteer, onStop, onSteerQueued, onUnqueue, onResume, autoK, onAutoK, models, onModel, onCompact, onOpenLibrary, panelOpen, onPanel,
 }: Props) {
@@ -86,6 +101,24 @@ export function Chat({
               <Sparkle size={14} />
               <Chip.Label>{skillName}</Chip.Label>
             </Chip>
+          ) : null}
+          {chat.sessionId ? (
+            <Popover>
+              <Button isIconOnly size="sm" variant="ghost" aria-label={t(lang, "instrButton")}>
+                <ListChecks size={18} />
+              </Button>
+              <Popover.Content placement="bottom end" className="w-[340px]">
+                <Popover.Dialog className="flex flex-col gap-3 p-4">
+                  <div>
+                    <Popover.Heading>{t(lang, "instrChatLabel")}</Popover.Heading>
+                    <p className="mt-1 text-[12px] leading-5 text-[var(--muted)]">
+                      {t(lang, "instrChatHelp")}
+                    </p>
+                  </div>
+                  <ChatInstructions lang={lang} sessionId={chat.sessionId} />
+                </Popover.Dialog>
+              </Popover.Content>
+            </Popover>
           ) : null}
           {!panelOpen && chat.sessionId ? (
             <Button

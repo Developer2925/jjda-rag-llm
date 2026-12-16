@@ -269,6 +269,24 @@ def _r():
     assert ttl[0]["article_title"] == "日本の医療安全", ttl[0]["article_title"]
 
 
+@check("s) the Settings switch turns OCR on and off; the environment flag forces it on")
+def _s():
+    os.environ.pop("JJDA_ALLOW_OCR", None)
+    try:
+        assert rag.ocr_enabled() is False and rag.ocr_forced() is False
+        rag.set_ocr_setting(True)
+        assert rag.ocr_enabled() is True and rag.ocr_forced() is False
+        rag.set_ocr_setting(False)
+        assert rag.ocr_enabled() is False
+        os.environ["JJDA_ALLOW_OCR"] = "1"
+        assert rag.ocr_enabled() is True and rag.ocr_forced() is True
+        rag.set_ocr_setting(False)
+        assert rag.ocr_enabled() is True, "the switch cannot turn off what the environment forces"
+    finally:
+        os.environ.pop("JJDA_ALLOW_OCR", None)
+        rag.set_ocr_setting(False)
+
+
 if __name__ == "__main__":
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")

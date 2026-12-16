@@ -720,13 +720,27 @@ class OcrDisabled(RuntimeError):
 OCR_DISABLED_MESSAGE = (
     "テキスト層のないPDF（スキャン）です。OCRに使う yomitoku は非商用ライセンス"
     "（CC BY-NC-SA 4.0）のため、既定では無効です。ライセンスを確認したうえで、"
+    "設定の「プライバシーとネットワーク」でOCRを有効にするか、"
     "環境変数 JJDA_ALLOW_OCR=1 を付けてサーバーを再起動すると有効になります。"
 )
 
 
+_OCR_SETTING = False  # the Settings switch; the server loads it at start and on change
+
+
+def set_ocr_setting(on: bool) -> None:
+    global _OCR_SETTING
+    _OCR_SETTING = bool(on)
+
+
+def ocr_forced() -> bool:
+    """Started with JJDA_ALLOW_OCR=1: on, and the Settings switch cannot turn it off."""
+    return os.environ.get("JJDA_ALLOW_OCR") == "1"
+
+
 def ocr_enabled() -> bool:
     """OCR (yomitoku, non-commercial licence) runs only when explicitly switched on."""
-    return os.environ.get("JJDA_ALLOW_OCR") == "1"
+    return ocr_forced() or _OCR_SETTING
 
 
 def load_pages(pdf_path: Path) -> List[Dict[str, Any]]:

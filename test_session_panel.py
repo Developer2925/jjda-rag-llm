@@ -518,6 +518,78 @@ def _():
     assert mdb.compact_session("00000000-0000-4000-8000-000000000000", "m") == {"compacted": False, "reason": "too_short"}
 
 
+@check("s. language hint for an English request, instructions last in the system text, guard line, control characters stripped")
+def _():
+    sid = seed()
+    rows = mdb.get_messages(sid)
+    en = rows + [{"role": "user", "content": "Please explain the reporting steps in English."}]
+    ja = mdb.build_prompt_messages(rows, [], follow_up=True)[0]["content"]
+    assert "【回答言語】" not in ja and "全体の指示:" not in ja and "このチャットの指示:" not in ja, "Japanese request, no rules: nothing added"
+    sys_en = mdb.build_prompt_messages(en, [], follow_up=True)[0]["content"]
+    assert "【回答言語】最新のメッセージは英語です" in sys_en
+    rules = {"global": "Always answer in English.\x00\x07", "chat": "  Use at most three bullets.  "}
+    sys_r = mdb.build_prompt_messages(en, [], follow_up=True, instructions=rules)[0]["content"]
+    assert "\x00" not in sys_r and "\x07" not in sys_r
+    assert "全体の指示:\nAlways answer in English." in sys_r and "このチャットの指示:\nUse at most three bullets." in sys_r
+    assert mdb.INSTRUCTIONS_GUARD in sys_r
+    assert sys_r.index("【出力形式") < sys_r.rindex("【ユーザー指示】"), "rules come after the built-in output rules"
+    assert sys_r.rstrip().endswith("Use at most three bullets."), "the user's rules are the last thing the model reads"
+    # a fixed language: strong rule in the tail, after the passages, plus a suffix on the last user message
+    hit = {"text": "転倒時は院長へ報告する。", "title": "手順書", "page": 3, "score": 0.9, "source": "x.pdf"}
+    fixed = {"global": "", "chat": "", "language_global": "auto", "language_chat": "en"}
+    msgs = mdb.build_prompt_messages(en, [hit], follow_up=True, instructions=fixed)
+    assert msgs[0]["content"].rstrip().endswith(mdb.LANGUAGE_RULES["en"]), "language rule is the last thing in the system text"
+    assert msgs[0]["content"].index("【JJDA資料】") < msgs[0]["content"].index(mdb.LANGUAGE_RULES["en"]), "rule comes after the passages"
+    assert msgs[-1]["role"] == "user" and msgs[-1]["content"].endswith(mdb.LANGUAGE_SUFFIX["en"]), "suffix on the last user message"
+    assert mdb.LANGUAGE_SUFFIX["en"] not in "".join(m["content"] for m in msgs[:-1] if m["role"] == "user")
+    ja_fixed = dict(fixed, language_chat="ja")
+    assert mdb.build_prompt_messages(en, [], follow_up=True, instructions=ja_fixed)[-1]["content"].endswith(mdb.LANGUAGE_SUFFIX["ja"])
+    # chat choice beats the global one; "auto" in the chat falls back to the global choice
+    both = {"global": "", "chat": "", "language_global": "ja", "language_chat": "en"}
+    assert mdb.explicit_language(both) == "en"
+    assert mdb.explicit_language(dict(both, language_chat="auto")) == "ja"
+    assert mdb.explicit_language({"language_global": "auto", "language_chat": "auto"}) is None
+    assert mdb.explicit_language(None) is None
+    auto = mdb.build_prompt_messages(en, [], follow_up=True, instructions={"language_global": "auto", "language_chat": "auto"})
+    assert not auto[-1]["content"].endswith(mdb.LANGUAGE_SUFFIX["ja"]) and not auto[-1]["content"].endswith(mdb.LANGUAGE_SUFFIX["en"])
+    # they survive a compaction (they are not part of the summarized messages)
+    info = {"text": "要約", "upto_id": rows[1]["id"]}
+    assert "全体の指示:" in mdb.build_prompt_messages(en, [], follow_up=True, summary=info, instructions=rules)[0]["content"]
+    assert mdb.clean_instructions("x" * 5000) == "x" * mdb.INSTRUCTIONS_MAX and mdb.clean_instructions(None) == ""
+    for text, want in (("Hello there", "en"), ("転倒しました", "ja"), ("12345", None), ("OK 資料", "ja"), ("Check the 資料 page please", "en")):
+        assert mdb.detect_language(text) == want, (text, mdb.detect_language(text))
+
+
+@check("t. global and chat instructions are stored, replaced, cleared; a missing chat is None; details carries the chat's")
+def _():
+    assert mdb.get_global_instructions() == ""
+    assert mdb.set_global_instructions("  Answer in English.  ") == "Answer in English."
+    assert mdb.get_global_instructions() == "Answer in English."
+    assert mdb.set_global_instructions("Be brief.") == "Be brief.", "replace, not append"
+    sid = seed()
+    assert mdb.get_session_instructions(sid) == ""
+    assert mdb.set_session_instructions(sid, "Cite pages.") == "Cite pages."
+    assert mdb.get_instructions(sid) == {
+        "global": "Be brief.", "chat": "Cite pages.", "language_global": "auto", "language_chat": "auto",
+    }
+    assert mdb.session_details(sid)["instructions"] == {"text": "Cite pages.", "language": "auto"}
+    assert mdb.set_session_language(sid, "en") == "en" and mdb.get_session_language(sid) == "en"
+    assert mdb.set_global_language("ja") == "ja" and mdb.get_global_language() == "ja"
+    assert mdb.session_details(sid)["instructions"]["language"] == "en"
+    assert mdb.clean_language("fr") == "auto" and mdb.clean_language("EN") == "auto" and mdb.clean_language("en") == "en"
+    assert mdb.set_session_language("00000000-0000-4000-8000-000000000000", "en") is None
+    mdb.set_global_language("auto")
+    other = seed()
+    assert mdb.get_session_instructions(other) == "", "rules belong to one chat"
+    assert mdb.set_session_instructions(sid, "  ") == "" and mdb.get_session_instructions(sid) == ""
+    assert mdb.set_session_instructions("00000000-0000-4000-8000-000000000000", "x") is None
+    assert mdb.set_global_instructions("") == "" and mdb.get_global_instructions() == ""
+    assert mdb.get_setting("ocr") is None
+    mdb.set_setting("ocr", "1")
+    mdb.set_setting("ocr", "0")
+    assert mdb.get_setting("ocr") == "0"
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

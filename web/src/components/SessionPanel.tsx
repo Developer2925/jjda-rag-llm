@@ -185,6 +185,7 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
   const turns = d.turns.slice(-WINDOW);
   const first = turns[0]?.index ?? 1;
   const name = (turn: Turn) => fmt(t(lang, "turnN"), { n: turn.index });
+  const unitS = t(lang, "unitS");
   const answered = d.turns.filter((x) => x.metrics?.outcome === "ok");
   const slowest = answered.reduce<Turn | null>(
     (a, x) => (a === null || (x.metrics?.total_ms ?? 0) > (a.metrics?.total_ms ?? 0) ? x : a),
@@ -230,7 +231,15 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
               ? {
                   retrieval: (x.metrics.retrieval_ms ?? 0) / 1000,
                   generation: (x.metrics.generation_ms ?? 0) / 1000,
-                  title: `${name(x)}: ${secs(x.metrics.total_ms)} ${t(lang, "unitS")}`,
+                  tip: {
+                    head: name(x),
+                    sub: x.model ?? undefined,
+                    rows: [
+                      { label: t(lang, "tipTotal"), value: `${secs(x.metrics.total_ms)} ${unitS}` },
+                      { label: t(lang, "legendGen"), value: `${secs(x.metrics.generation_ms)} ${unitS}`, swatch: "accent" },
+                      { label: t(lang, "legendRetr"), value: `${secs(x.metrics.retrieval_ms)} ${unitS}`, swatch: "neutral" },
+                    ],
+                  },
                 }
               : null,
           )}
@@ -255,10 +264,25 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
           max={d.context_limit}
           limit={d.context_limit}
           limitLabel={fmt(t(lang, "chLimit"), { n: num(d.context_limit) })}
-          points={turns.map((x) => ({
-            value: x.prompt_tokens === null ? null : x.prompt_tokens + (x.completion_tokens ?? 0),
-            title: `${name(x)}: ${num(x.prompt_tokens === null ? null : x.prompt_tokens + (x.completion_tokens ?? 0))}`,
-          }))}
+          points={turns.map((x) => {
+            const total = x.prompt_tokens === null ? null : x.prompt_tokens + (x.completion_tokens ?? 0);
+            return {
+              value: total,
+              tip:
+                total === null
+                  ? null
+                  : {
+                      head: name(x),
+                      sub: x.model ?? undefined,
+                      rows: [
+                        { label: t(lang, "tipPrompt"), value: num(x.prompt_tokens) },
+                        { label: t(lang, "tipAnswer"), value: num(x.completion_tokens) },
+                        { label: t(lang, "tipContext"), value: num(total) },
+                        { label: t(lang, "tipOfLimit"), value: `${Math.round((total / d.context_limit) * 100)}%` },
+                      ],
+                    },
+            };
+          })}
         />
       </section>
 
@@ -272,7 +296,18 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
           max={maxTps}
           points={turns.map((x) => ({
             value: x.metrics?.gen_tps ?? null,
-            title: `${name(x)}: ${x.metrics?.gen_tps ?? "–"} tok/s`,
+            tip:
+              x.metrics?.gen_tps == null
+                ? null
+                : {
+                    head: name(x),
+                    sub: x.model ?? undefined,
+                    rows: [
+                      { label: t(lang, "tipSpeed"), value: `${Math.round(x.metrics.gen_tps)} tok/s` },
+                      { label: t(lang, "tipAnswer"), value: num(x.completion_tokens) },
+                      { label: t(lang, "legendGen"), value: `${secs(x.metrics.generation_ms)} ${unitS}` },
+                    ],
+                  },
           }))}
         />
       </section>
@@ -283,7 +318,27 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
           label={t(lang, "chRetrieval")}
           hitsLabel={(n) => fmt(t(lang, "hitsCount"), { n })}
           dots={turns.map((x) =>
-            x.metrics ? { score: x.metrics.top_score, hits: x.metrics.hits, title: `${name(x)}: ${x.metrics.top_score ?? "–"}` } : null,
+            x.metrics
+              ? {
+                  score: x.metrics.top_score,
+                  hits: x.metrics.hits,
+                  tip: {
+                    head: name(x),
+                    sub: x.model ?? undefined,
+                    rows: [
+                      {
+                        label: t(lang, "tipTopScore"),
+                        value: x.metrics.top_score === null ? "–" : x.metrics.top_score.toFixed(2),
+                        swatch: x.metrics.top_score !== null && x.metrics.top_score < 0.5 ? "warn" : "accent",
+                      },
+                      { label: t(lang, "tipHits"), value: num(x.metrics.hits) },
+                      ...(x.metrics.top_score !== null && x.metrics.top_score < 0.5
+                        ? [{ label: t(lang, "tipWeak"), value: "< 0.5" }]
+                        : []),
+                    ],
+                  },
+                }
+              : null,
           )}
         />
       </section>
@@ -300,7 +355,20 @@ function PerformanceTab({ d, lang }: { d: SessionDetails; lang: Lang }) {
           first={first}
           label={t(lang, "chChecks")}
           checks={turns.map(checkOf)}
-          titles={turns.map((x) => name(x))}
+          tips={turns.map((x) => {
+            const c = checkOf(x);
+            if (!c || !x.metrics) return null;
+            const verdict =
+              c === "ok" ? "ckGrounded" : c === "warn" ? "ckUnverified" : c === "fallback" ? "ckFallback" : "ckNoSources";
+            return {
+              head: name(x),
+              sub: x.model ?? undefined,
+              rows: [
+                { label: t(lang, "tipCheck"), value: t(lang, verdict) },
+                { label: t(lang, "tipHits"), value: num(x.metrics.hits) },
+              ],
+            };
+          })}
         />
       </section>
 
