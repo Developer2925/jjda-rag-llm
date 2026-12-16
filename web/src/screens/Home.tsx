@@ -4,6 +4,8 @@ import { ArrowUpRight, Book, Sparkle } from "@phosphor-icons/react";
 import { Composer, type AttachProps } from "../components/Composer";
 import { AttachmentPreview, type PreviewTarget } from "../components/AttachmentPreview";
 import { NARROW, useMedia } from "../useMedia";
+import { DropOverlay } from "../components/DropOverlay";
+import { useScreenDrop } from "../useScreenDrop";
 import { t, type Lang } from "../i18n";
 import type { Effort, SessionKind, Skill, Status } from "../api";
 
@@ -82,6 +84,8 @@ export function Home({ lang, status, skills, busy, models, recommended, thinking
     },
   };
 
+  const dropping = useScreenDrop(attach);
+
   const suggestions = [
     [t(lang, "exWaitingRoom"), t(lang, "exWaitingRoomText")],
     [t(lang, "exFaint"), t(lang, "exFaintText")],
@@ -90,6 +94,7 @@ export function Home({ lang, status, skills, busy, models, recommended, thinking
 
   return (
     <main className="flex min-h-full flex-1 flex-col bg-[var(--background)]">
+      <DropOverlay lang={lang} show={dropping} />
       <div className="flex flex-1 flex-col items-center justify-center px-6">
         <div className="w-full max-w-[720px]">
           <div className="flex items-center justify-center gap-4">

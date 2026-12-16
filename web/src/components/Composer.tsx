@@ -29,7 +29,8 @@ export type AttachProps = {
   /** Name of the file being read right now. */
   reading: string | null;
   disabled?: boolean;
-  onAdd: (file: File) => void;
+  /** May return a promise: a screen-wide drop of several files waits for each one. */
+  onAdd: (file: File) => void | Promise<unknown>;
   onRemove: (id: number) => void;
   /** Click on a file chip: show it in the right panel. */
   onOpen?: (id: number) => void;
@@ -299,18 +300,6 @@ export function Composer({
       <Surface
         variant="default"
         className="field-card relative w-full rounded-[20px] border-0 p-3"
-        onDragOver={attach ? (event) => event.preventDefault() : undefined}
-        onDrop={
-          attach
-            ? (event) => {
-                event.preventDefault();
-                const file = event.dataTransfer.files?.[0];
-                if (file && !attach.disabled && attach.reading === null && attach.items.length < attach.max) {
-                  attach.onAdd(file);
-                }
-              }
-            : undefined
-        }
         onFocus={(event) => {
           if (event.target instanceof HTMLTextAreaElement) setFocused(true);
         }}

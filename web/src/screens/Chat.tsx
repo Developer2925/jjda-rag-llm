@@ -1,7 +1,9 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Chip, Popover, Spinner, toast } from "@heroui/react";
 import { ChartBar, ListChecks, Sparkle, SidebarSimple } from "@phosphor-icons/react";
-import { Composer } from "../components/Composer";
+import { Composer, type AttachProps } from "../components/Composer";
+import { DropOverlay } from "../components/DropOverlay";
+import { useScreenDrop } from "../useScreenDrop";
 import { QueueList } from "../components/QueueList";
 import { ContextRing } from "../components/ContextRing";
 import type { AutoRange } from "../components/AutoCompact";
@@ -141,6 +143,18 @@ export function Chat({
     const code = await files.add(file);
     if (code) toast(t(lang, `attachErr_${code}` as "attachErr_fail") ?? t(lang, "attachErr_fail"), { timeout: 6000 });
   };
+  const attach: AttachProps | undefined = chat.sessionId
+    ? {
+        items: waiting,
+        max: files.max - (files.items.length - waiting.length), // sent files still count toward the chat's limit
+        reading: files.reading,
+        disabled: chat.busy,
+        onAdd: (file) => addFile(file),
+        onRemove: (id) => void files.remove(id),
+        onOpen: (id) => void openFile(id),
+      }
+    : undefined;
+  const dropping = useScreenDrop(attach);
   const lastUser = chat.messages.map((m) => m.role).lastIndexOf("user");
 
   useEffect(() => {
@@ -169,6 +183,7 @@ export function Chat({
 
   return (
     <div className="flex h-full min-w-0 flex-1">
+    <DropOverlay lang={lang} show={dropping} />
     <main className="flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
       <header className="flex items-center justify-between gap-2 px-4 py-3 sm:gap-4 sm:px-6 sm:py-4">
         <h1 className="truncate text-[17px] font-semibold">{title}</h1>
@@ -354,19 +369,7 @@ export function Chat({
             thinking={thinking}
             effort={effort}
             onEffort={onEffort}
-            attach={
-              chat.sessionId
-                ? {
-                    items: waiting,
-                    max: files.max - (files.items.length - waiting.length), // sent files still count toward the chat's limit
-                    reading: files.reading,
-                    disabled: chat.busy,
-                    onAdd: (file) => void addFile(file),
-                    onRemove: (id) => void files.remove(id),
-                    onOpen: (id) => void openFile(id),
-                  }
-                : undefined
-            }
+            attach={attach}
             leading={
               chat.sessionId ? (
                 <ContextRing
