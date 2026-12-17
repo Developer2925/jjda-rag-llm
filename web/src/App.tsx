@@ -106,6 +106,17 @@ export default function App() {
     void reloadSessions();
   }, [reloadSessions]);
 
+  // A summary or compaction keeps running on the server when the page is reloaded: pick it up again.
+  const { attach: attachRun } = chat;
+  useEffect(() => {
+    void attachRun().then((outcome) => {
+      if (outcome === "stopped") toast(t(lang, "summaryStopped"), { timeout: 3000 });
+      else if (outcome === "error") toast(t(lang, "summaryFailed"), { variant: "danger", timeout: 5000 });
+    });
+    // Once, when the page loads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Search the current mode's sessions: 2+ characters, 200 ms after the last key.
   useEffect(() => {
     const q = query.trim();

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 import logging
 import asyncio
 import base64
+import contextvars
 import os
 import re
 import secrets
@@ -388,7 +389,7 @@ async def session_compact(request: Request):
 
     Holds HEAVY_LOCK like a chat turn and registers as the active run, so Stop works.
     """
-    global ACTIVE_RUN
+    global ACTIVE_RUN, CURRENT_RUN
     session_id = request.path_params["session_id"]
     if not _valid_session_id(session_id):
         return _bad("bad_id")
@@ -405,6 +406,8 @@ async def session_compact(request: Request):
     token = mdb.begin_cancel()
     token.run_id = _run_id(data.get("run_id"))
     ACTIVE_RUN = token
+    record = RunRecord("compact", session_id, token.run_id)
+    CURRENT_RUN = record
     try:
         result = await run_in_threadpool(mdb.compact_session, session_id, model)
     except mdb.RunCancelled:
@@ -418,6 +421,9 @@ async def session_compact(request: Request):
     finally:
         if ACTIVE_RUN is token:
             ACTIVE_RUN = None
+        if CURRENT_RUN is record:
+            CURRENT_RUN = None
+        record.finish("ok")
         HEAVY_LOCK.release()
     return JSONResponse(result)
 
@@ -789,10 +795,137 @@ async def attachment_reocr(request: Request):
     )
 
 
+RUN_PROGRESS_CAP = 2000  # progress events kept per run; a summary sends well under a hundred
+
+
+class RunRecord:
+    """A summary or compaction in flight. It belongs to the server, not to the page that started it:
+    a page that is closed or reloaded only stops listening, and the next page finds it with GET /api/run."""
+
+    def __init__(self, kind: str, session_id: str, run_id: Optional[str], name: str = "") -> None:
+        self.kind = kind
+        self.name = name  # the file being summarized, for the title of the progress block
+        self.session_id = session_id
+        self.run_id = run_id
+        self.started = time.monotonic()
+        self.progress: Optional[Dict[str, Any]] = None  # the latest progress event
+        self.outcome: Optional[str] = None  # "ok" | "stopped" | "error" once finished
+        self.finished = False
+        self._events: List[Any] = []
+        self._lock = threading.Lock()
+
+    def publish(self, name: str, data: Dict[str, Any]) -> None:
+        with self._lock:
+            if name == "progress":
+                self.progress = data
+                if len(self._events) >= RUN_PROGRESS_CAP:
+                    return
+            self._events.append((name, data))
+
+    def finish(self, outcome: str) -> None:
+        """Last call of a run: every event is published before `finished` turns true."""
+        with self._lock:
+            self.outcome = outcome
+            self.finished = True
+
+    def since(self, seen: int):
+        """Events after the first `seen`, and whether the run is over. Taken together, so a finished run has no event left behind."""
+        with self._lock:
+            return self._events[seen:], self.finished
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "session_id": self.session_id,
+            "run_id": self.run_id,
+            "name": self.name,
+            "elapsed_s": int(time.monotonic() - self.started),
+            "progress": self.progress,
+        }
+
+
+async def follow_run(record: RunRecord) -> AsyncIterator[bytes]:
+    """Relay a run's events as SSE. Closing this generator (the page went away) never touches the run."""
+    seen = 0
+    while True:
+        events, over = record.since(seen)
+        for name, data in events:
+            yield _sse(name, data)
+        seen += len(events)
+        if over:
+            return
+        await asyncio.sleep(0.2)
+
+
+def start_summary(session_id: str, attachment_id: int, model: str, lang: str, run_id: Optional[str], name: str = "") -> RunRecord:
+    """Summarize a file on its own thread. The caller holds HEAVY_LOCK: the thread takes it over and frees it.
+
+    The stop switch is made here, so Stop works at once; the thread runs inside a copy of this
+    context, which is where call_ollama looks for it."""
+    global ACTIVE_RUN, CURRENT_RUN
+    record = RunRecord("summary", session_id, run_id, name)
+    ctx = contextvars.copy_context()
+    token = ctx.run(mdb.begin_cancel)
+    token.run_id = run_id
+    record.publish("status", {"stage": "starting"})
+
+    def work() -> None:
+        global ACTIVE_RUN, CURRENT_RUN
+        final: Optional[tuple] = None
+        outcome = "error"
+        try:
+            for event in mdb.summarize_attachment(session_id, attachment_id, model, lang):
+                body = {k: v for k, v in event.items() if k != "status"}
+                if event.get("status") == "progress":
+                    record.publish("progress", body)
+                elif event.get("status") == "done":
+                    final, outcome = ("done", body), "ok"
+        except mdb.RunCancelled:
+            final, outcome = ("stopped", {}), "stopped"
+        except mdb.SummaryError as exc:
+            final = ("error", {"code": exc.code})
+        except mdb.OllamaError:
+            LOG.exception("summary: ollama failed")
+            final = ("error", {"code": "model_unavailable"})
+        except Exception:  # noqa: BLE001
+            LOG.exception("summary failed")
+            final = ("error", {"code": "summary_failed"})
+        finally:
+            token.cancel()
+            if ACTIVE_RUN is token:
+                ACTIVE_RUN = None
+            if CURRENT_RUN is record:
+                CURRENT_RUN = None
+            HEAVY_LOCK.release()  # before the last event, so a page that sees "done" finds the lock free
+            try:
+                if final is not None:
+                    record.publish(*final)
+            finally:
+                record.finish(outcome)  # a reader must always find the end
+
+    ACTIVE_RUN = token
+    CURRENT_RUN = record
+    try:
+        threading.Thread(target=ctx.run, args=(work,), name="jjda-summary", daemon=True).start()
+    except BaseException:
+        ACTIVE_RUN = None
+        CURRENT_RUN = None
+        raise  # the caller still holds the lock and frees it
+    return record
+
+
+async def api_run(request: Request):
+    """The summary or compaction in flight, so a page that was reloaded can pick the run up again."""
+    record = CURRENT_RUN
+    if record is None or record.finished:
+        return JSONResponse({"active": False})
+    return JSONResponse({"active": True, **record.snapshot()})
+
+
 async def attachment_summary(request: Request):
     """Summarize one kept file in parts and store the result as a chat turn. Streams progress (SSE).
-    Heavy and slow (a model call per part): holds HEAVY_LOCK like a chat turn and Stop cancels it."""
-    global ACTIVE_RUN
+    Heavy and slow (a model call per part): holds HEAVY_LOCK like a chat turn and Stop cancels it.
+    The run is the server's: closing the page does not cancel it (see RunRecord)."""
     session_id = request.path_params["session_id"]
     raw = request.path_params["attachment_id"]
     if not _valid_session_id(session_id) or not raw.isdigit() or len(raw) > 9:
@@ -806,39 +939,17 @@ async def attachment_summary(request: Request):
         model = mdb.DEFAULT_MODEL
     lang = data.get("lang") if data.get("lang") in mdb.SUMMARY_LANGS else "ja"
     run_id = _run_id(data.get("run_id"))
-    if await run_in_threadpool(mdb.get_attachment, session_id, attachment_id) is None:
+    found = await run_in_threadpool(mdb.get_attachment, session_id, attachment_id)
+    if found is None:
         return _bad("not_found", 404)
     if not HEAVY_LOCK.acquire(blocking=False):
         return _bad("busy", 409)
-
-    async def guarded():
-        global ACTIVE_RUN
-        token = mdb.begin_cancel()
-        token.run_id = run_id
-        ACTIVE_RUN = token
-        try:
-            yield _sse("status", {"stage": "starting"})
-            async for event in _async_events(mdb.summarize_attachment(session_id, attachment_id, model, lang)):
-                if event.get("status") == "progress":
-                    yield _sse("progress", {k: v for k, v in event.items() if k != "status"})
-                elif event.get("status") == "done":
-                    yield _sse("done", {k: v for k, v in event.items() if k != "status"})
-        except mdb.RunCancelled:
-            yield _sse("stopped", {})
-        except mdb.SummaryError as exc:
-            yield _sse("error", {"code": exc.code})
-        except mdb.OllamaError:
-            LOG.exception("summary: ollama failed")
-            yield _sse("error", {"code": "model_unavailable"})
-        except Exception:  # noqa: BLE001
-            LOG.exception("summary failed")
-            yield _sse("error", {"code": "summary_failed"})
-        finally:
-            token.cancel()  # a dropped connection must not leave the worker thread generating
-            if ACTIVE_RUN is token:
-                ACTIVE_RUN = None
-
-    return LockedStream(guarded(), media_type="text/event-stream")
+    try:
+        record = start_summary(session_id, attachment_id, model, lang, run_id, str(found.get("name", "")) if isinstance(found, dict) else "")
+    except BaseException:
+        HEAVY_LOCK.release()
+        raise
+    return StreamingResponse(follow_run(record), media_type="text/event-stream")
 
 
 async def attachment_page(request: Request):
@@ -1046,6 +1157,8 @@ def _fallback_answer(hits: List[Dict[str, Any]]) -> str:
 
 # The one chat run in flight (HEAVY_LOCK allows only one). POST /api/chat/stop cancels it.
 ACTIVE_RUN: Optional[Any] = None
+# What a page that has just loaded asks about (GET /api/run): the summary or compaction in flight.
+CURRENT_RUN: Optional["RunRecord"] = None
 
 
 _RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -1564,6 +1677,7 @@ async def api_upload(request: Request):
 # ---------------------------------------------------------------------------
 routes = [
     Route("/api/status", api_status, methods=["GET"]),
+    Route("/api/run", api_run, methods=["GET"]),
     Route("/api/sessions", sessions_collection, methods=["GET", "POST"]),
     Route("/api/sessions/search", sessions_search, methods=["GET"]),
     Route("/api/sessions/{session_id}", session_item, methods=["PATCH", "DELETE"]),

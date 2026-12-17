@@ -551,6 +551,121 @@ def _():
     restore()
 
 
+# ------------------------------------------------- a run belongs to the server, not to the page
+import asyncio
+import time
+
+
+def wait_for(cond, secs=10.0):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def start(sid, aid, run_id):
+    assert server.HEAVY_LOCK.acquire(blocking=False)  # the caller holds the lock; the run takes it over
+    return server.start_summary(sid, aid, MODEL, "ja", run_id)
+
+
+def lock_free():
+    ok = server.HEAVY_LOCK.acquire(blocking=False)
+    if ok:
+        server.HEAVY_LOCK.release()
+    return ok
+
+
+@check("f6 a run nobody reads still finishes, stores the turn and frees the lock")
+def _():
+    sid, aid = new_session_with_file(pages_of(8, 900))
+    fake_model(lambda n, s, u: f"要点{n}")
+    rec = start(sid, aid, "own1")
+    assert wait_for(lambda: rec.finished), "run never ended"
+    assert rec.outcome == "ok" and len(mdb.get_messages(sid)) == 2
+    assert lock_free() and server.ACTIVE_RUN is None and server.CURRENT_RUN is None
+    restore()
+
+
+@check("f7 closing the stream half way does not cancel the run")
+def _():
+    sid, aid = new_session_with_file(pages_of(10, 900))
+    gate = threading.Event()
+
+    def reply(n, s, u):
+        if n == 2:
+            gate.wait(10)
+        return "x"
+
+    fake_model(reply)
+    rec = start(sid, aid, "own2")
+
+    async def read_one_then_close():
+        gen = server.follow_run(rec)
+        first = await gen.__anext__()
+        await gen.aclose()  # the page went away
+        return first
+
+    first = asyncio.run(read_one_then_close())
+    assert first.startswith(b"event: "), first
+    assert not rec.finished and not server.ACTIVE_RUN.cancelled
+    gate.set()
+    assert wait_for(lambda: rec.finished) and rec.outcome == "ok"
+    assert len(mdb.get_messages(sid)) == 2
+    restore()
+
+
+@check("f8 GET /api/run tells a fresh page what is running; nothing once it ends")
+def _():
+    assert client.get("/api/run").json() == {"active": False}
+    sid, aid = new_session_with_file(pages_of(10, 900))
+    seen, gate = threading.Event(), threading.Event()
+
+    def reply(n, s, u):
+        if n == 2:
+            seen.set()
+            gate.wait(10)
+        return "x"
+
+    fake_model(reply)
+    rec = start(sid, aid, "own3")
+    assert seen.wait(10)
+    got = client.get("/api/run").json()
+    assert got["active"] is True and got["kind"] == "summary", got
+    assert got["session_id"] == sid and got["run_id"] == "own3", got
+    assert isinstance(got["elapsed_s"], int) and got["elapsed_s"] >= 0, got
+    assert got["progress"]["stage"] == "part" and got["progress"]["n"] >= 2, got
+    gate.set()
+    assert wait_for(lambda: rec.finished)
+    assert client.get("/api/run").json() == {"active": False}
+    restore()
+
+
+@check("f9 Stop by run id ends a run that has no reader; nothing is stored")
+def _():
+    sid, aid = new_session_with_file(pages_of(10, 900))
+    seen, gate = threading.Event(), threading.Event()
+
+    def reply(n, s, u):
+        if n == 2:
+            seen.set()
+            gate.wait(10)
+            if server.ACTIVE_RUN is not None and server.ACTIVE_RUN.cancelled:
+                raise mdb.RunCancelled()
+        return "x"
+
+    fake_model(reply)
+    rec = start(sid, aid, "own4")
+    assert seen.wait(10)
+    assert client.post("/api/chat/stop", json={"run_id": "wrong"}, headers=ORIGIN).json() == {"stopped": False}
+    assert client.post("/api/chat/stop", json={"run_id": "own4"}, headers=ORIGIN).json() == {"stopped": True}
+    gate.set()
+    assert wait_for(lambda: rec.finished) and rec.outcome == "stopped"
+    assert mdb.get_messages(sid) == [] and lock_free() and server.ACTIVE_RUN is None
+    restore()
+
+
 def main():
     failed = [n for n, ok, _ in RESULTS if not ok]
     print()

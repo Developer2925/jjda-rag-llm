@@ -368,6 +368,12 @@ export const summarizeAttachment = (
     onEvent,
   );
 
+/** The summary or compaction the server is running, so a reloaded page can pick it up. */
+export type RunInfo =
+  | { active: false }
+  | { active: true; kind: "summary" | "compact"; session_id: string; run_id: string | null; name: string; elapsed_s: number; progress: Record<string, unknown> | null };
+export const getRun = () => request<RunInfo>("GET", "/api/run");
+
 export type ReocrResult = { attachment: Attachment; before_chars: number; after_chars: number; changed: boolean };
 /** Read a kept file again with OCR (over its stored page pictures). Slow: one OCR run. */
 export const reocrAttachment = (id: string, attachmentId: number) =>

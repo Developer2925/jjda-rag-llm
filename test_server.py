@@ -1034,6 +1034,36 @@ def _():
     server.HEAVY_LOCK.release()
 
 
+@check("y8b. a compaction in flight shows in GET /api/run, and is gone when it ends")
+def _():
+    import threading
+    import uuid
+
+    server, client = fresh_client()
+    sid = str(uuid.uuid4())
+    server.mdb.get_session = lambda i: {"id": i}
+    seen, gate = threading.Event(), threading.Event()
+
+    def slow(i, m):
+        seen.set()
+        gate.wait(10)
+        return {"compacted": True, "covered": 2, "summary_chars": 10}
+
+    server.mdb.compact_session = slow
+    out = {}
+    t = threading.Thread(
+        target=lambda: out.update(r=client.post(f"/api/sessions/{sid}/compact", json={"run_id": "k1"}, headers=ORIGIN))
+    )
+    t.start()
+    assert seen.wait(10)
+    got = TestClient(server.app, base_url="http://127.0.0.1:8600").get("/api/run").json()
+    assert got["active"] is True and got["kind"] == "compact" and got["session_id"] == sid and got["run_id"] == "k1", got
+    gate.set()
+    t.join(10)
+    assert out["r"].status_code == 200
+    assert client.get("/api/run").json() == {"active": False}
+
+
 @check("y9. a compacted session hands its summary to the prompt builder")
 def _():
     server, client = fresh_client()

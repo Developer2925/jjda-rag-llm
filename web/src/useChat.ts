@@ -6,6 +6,7 @@ import {
   chat,
   compactSession,
   getMessages,
+  getRun,
   getSessionDetails,
   stopChat,
   summarizeAttachment,
@@ -80,6 +81,20 @@ type LiveRun = {
   detached: boolean;
   slice: RunSlice;
 };
+
+/** The block's state out of a progress event (live from the stream, or the latest one from GET /api/run). */
+function summaryOf(name: string, d: Record<string, unknown> | null, parts: number): SummaryRun {
+  if (!d) return { name, stage: "starting", i: 0, n: 0, first: null, last: null, parts };
+  return {
+    name,
+    stage: String(d.stage) as SummaryRun["stage"],
+    i: Number(d.i) || 0,
+    n: Number(d.n) || 0,
+    first: typeof d.first === "number" ? d.first : null,
+    last: typeof d.last === "number" ? d.last : null,
+    parts,
+  };
+}
 
 const pctOf = (c: ContextUsage | null): number | null =>
   c && c.used !== null ? Math.min(100, Math.round((c.used / c.limit) * 100)) : null;
@@ -526,19 +541,8 @@ export function useChat(
         await summarizeAttachment(id, attachmentId, model, lang, runId, (e) => {
           const d = e.data;
           if (e.event === "progress") {
-            const stage = String(d.stage) as SummaryRun["stage"];
-            if (stage === "part") parts = Number(d.n) || 0;
-            runSet({
-              summary: {
-                name,
-                stage,
-                i: Number(d.i) || 0,
-                n: Number(d.n) || 0,
-                first: typeof d.first === "number" ? d.first : null,
-                last: typeof d.last === "number" ? d.last : null,
-                parts,
-              },
-            });
+            if (String(d.stage) === "part") parts = Number(d.n) || 0;
+            runSet({ summary: summaryOf(name, d, parts) });
           } else if (e.event === "stopped") outcome = "stopped";
           else if (e.event === "error") {
             outcome = "error";
@@ -561,6 +565,58 @@ export function useChat(
     },
     [settle],
   );
+
+  /** After a reload: pick up the summary or compaction the server is still running, and follow it until it ends. */
+  const attach = useCallback(async (): Promise<"ok" | "stopped" | "error" | null> => {
+    if (busyRef.current) return null;
+    const run = await getRun().catch(() => null);
+    if (!run || !run.active || busyRef.current) return null;
+    const id = run.session_id;
+    const kind = run.kind;
+    busyRef.current = true;
+    steerRef.current = false;
+    runRef.current = run.run_id ?? undefined;
+    let parts = 0;
+    const view = (d: Record<string, unknown> | null) => {
+      if (d && String(d.stage) === "part") parts = Number(d.n) || 0;
+      return kind === "summary" ? summaryOf(run.name, d, parts) : null;
+    };
+    const before = kind === "summary" ? await getMessages(id).then((m) => m.length).catch(() => -1) : 0;
+    const slice: RunSlice = {
+      busy: true,
+      stage: kind === "summary" ? "summarizing" : "compacting",
+      trace: [],
+      summary: view(run.progress),
+      compaction: kind === "compact" ? { phase: "running", auto: false, fromPct: null, limitPct: 0, toPct: null } : null,
+      startedAt: Date.now() - run.elapsed_s * 1000, // the server's clock decides how long it has run
+      stopping: false,
+      model: modelRef.current,
+    };
+    beginRun(id, slice);
+    if (viewing()) patch({ ...slice, error: null, stopped: false });
+    let failures = 0;
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const now = await getRun().catch(() => null);
+      if (!now) {
+        if (++failures >= 5) break; // the server is gone
+        continue;
+      }
+      failures = 0;
+      if (!now.active || now.run_id !== (run.run_id ?? null)) break;
+      if (kind === "summary") runSet({ summary: view(now.progress) });
+    }
+    const stoppedByUser = !!liveRef.current?.slice.stopping;
+    let outcome: "ok" | "stopped" | "error" = "ok";
+    if (kind === "summary") {
+      const after = await getMessages(id).catch(() => null);
+      if (after && sessionRef.current === id) patch({ messages: after });
+      if (stoppedByUser) outcome = "stopped";
+      else if (!after || after.length <= before) outcome = "error";
+    }
+    settle(outcome, false);
+    return outcome;
+  }, [settle]);
 
   /** Send now when idle. While a task runs, queue it, or with `steer` stop the task and run this next. */
   const submit = useCallback(
@@ -675,6 +731,7 @@ export function useChat(
   return {
     state,
     runningId,
+    attach,
     send,
     compact,
     summarize,
